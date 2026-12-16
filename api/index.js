@@ -248,7 +248,7 @@ app.get('/api/caller/:callerId/queue', async (req, res) => {
 
          UNION ALL
 
-         SELECT DISTINCT ON (l.contact_id, l.caller_id)
+         (SELECT DISTINCT ON (l.contact_id, l.caller_id)
                 c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
                 ca.id AS caller_id, ca.name AS caller_name,
                 'Done' AS status,
@@ -261,7 +261,7 @@ app.get('/api/caller/:callerId/queue', async (req, res) => {
          JOIN contacts c ON c.id = l.contact_id
          JOIN callers ca ON ca.id = l.caller_id
          WHERE (l.created_at AT TIME ZONE 'Asia/Kolkata')::date = $1::date
-         ORDER BY l.contact_id, l.caller_id, l.created_at DESC
+         ORDER BY l.contact_id, l.caller_id, l.created_at DESC)
        ) t
        ORDER BY (t.status = 'Pending') DESC, t.sort_time DESC`,
       [todayIST]

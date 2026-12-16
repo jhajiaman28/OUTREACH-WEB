@@ -726,6 +726,153 @@ app.put('/api/admin/callers/:id', requireAdmin, async (req, res) => {
   }
 });
 
+app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
+  const rawIds = Array.isArray(req.body?.callerIds) ? req.body.callerIds : [];
+  const callerIds = [...new Set(rawIds.map(Number).filter(Number.isInteger))];
+  const poolMode = req.body?.poolMode === 'all_eligible' ? 'all_eligible' : 'no_answer_only';
+  if (!callerIds.length) {
+    return res.status(400).json({ error: 'Select at least one active caller.' });
+  }
+
+  const pool = getPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const todayIST = getTodayIST();
+    const activeEvent = await getActiveEvent(client);
+
+    const callersRes = await client.query(
+      `SELECT id, name, gender, segments
+       FROM callers
+       WHERE id = ANY($1::int[]) AND is_active = TRUE
+       ORDER BY id ASC`,
+      [callerIds]
+    );
+    const selectedCallers = callersRes.rows.map((ca) => {
+      const lowerSegs = (ca.segments || ['General']).map((s) => String(s).trim().toLowerCase());
+      const allowAny = lowerSegs.includes('any') || lowerSegs.includes('all') || lowerSegs.includes('*');
+      return { ...ca, lowerSegs, allowAny, assignedCount: 0 };
+    });
+    if (!selectedCallers.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'No active callers matched your selection.' });
+    }
+
+    // Lock and fetch all eligible unassigned contacts in 1 query
+    const poolRes = await client.query(
+      `SELECT c.id, c.gender, c.segment, c.is_priority, c.last_caller_id,
+              ll.outcome AS latest_outcome
+       FROM contacts c
+       LEFT JOIN LATERAL (
+         SELECT outcome, remove_from_group
+         FROM call_logs
+         WHERE contact_id = c.id AND event_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) ll ON TRUE
+       WHERE c.is_archived = FALSE
+         AND (c.assigned_caller_id IS NULL OR c.assigned_date < $2::date)
+         AND NOT EXISTS (
+           SELECT 1 FROM call_logs lt
+           WHERE lt.contact_id = c.id
+             AND lt.event_id = $1
+             AND (lt.outcome = ANY($3::text[]) OR lt.remove_from_group = TRUE)
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM call_logs ltoday
+           WHERE ltoday.contact_id = c.id
+             AND ltoday.event_id = $1
+             AND (ltoday.created_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date
+         )
+         AND (
+           $4::text = 'all_eligible'
+           OR ll.outcome IS NULL
+           OR ll.outcome = 'No Answer'
+         )
+       ORDER BY c.id ASC
+       FOR UPDATE OF c SKIP LOCKED`,
+      [activeEvent.id, todayIST, TERMINAL_OUTCOMES, poolMode]
+    );
+
+    const remaining = poolRes.rows.map((r) => ({
+      ...r,
+      segLower: String(r.segment || 'General').trim().toLowerCase(),
+      calledInEvent: r.latest_outcome ? 1 : 0,
+    }));
+
+    const genderRank = (callerGender, contactGender) => {
+      if (callerGender === 'Female') {
+        return contactGender === 'Female' ? 1 : contactGender === 'Unknown' ? 2 : 3;
+      }
+      return contactGender === 'Male' ? 1 : contactGender === 'Unknown' ? 2 : 3;
+    };
+
+    const assignedContactIds = [];
+    const assignedCallerIds = [];
+
+    // Round-robin distribution obeying GSVM segment lock, Gender Priority & Same-Caller preference
+    let progress = true;
+    while (progress && remaining.length > 0) {
+      progress = false;
+      for (const ca of selectedCallers) {
+        let bestIdx = -1;
+        let bestKey = null;
+        for (let i = 0; i < remaining.length; i += 1) {
+          const c = remaining[i];
+          if (!ca.allowAny && !ca.lowerSegs.includes(c.segLower)) continue;
+          const gRank = genderRank(ca.gender, c.gender);
+          const prio = c.is_priority ? 0 : 1;
+          const same = c.last_caller_id === ca.id ? 0 : 1;
+          const called = c.calledInEvent;
+          const key = [gRank, prio, same, called, c.id];
+          if (
+            !bestKey ||
+            key[0] < bestKey[0] ||
+            (key[0] === bestKey[0] && key[1] < bestKey[1]) ||
+            (key[0] === bestKey[0] && key[1] === bestKey[1] && key[2] < bestKey[2]) ||
+            (key[0] === bestKey[0] && key[1] === bestKey[1] && key[2] === bestKey[2] && key[3] < bestKey[3]) ||
+            (key[0] === bestKey[0] && key[1] === bestKey[1] && key[2] === bestKey[2] && key[3] === bestKey[3] && key[4] < bestKey[4])
+          ) {
+            bestKey = key;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx !== -1) {
+          const picked = remaining.splice(bestIdx, 1)[0];
+          assignedContactIds.push(picked.id);
+          assignedCallerIds.push(ca.id);
+          ca.assignedCount += 1;
+          progress = true;
+        }
+      }
+    }
+
+    if (assignedContactIds.length > 0) {
+      await client.query(
+        `UPDATE contacts c
+         SET assigned_caller_id = a.caller_id,
+             assigned_date = $3::date,
+             updated_at = NOW()
+         FROM UNNEST($1::int[], $2::int[]) AS a(contact_id, caller_id)
+         WHERE c.id = a.contact_id`,
+        [assignedContactIds, assignedCallerIds, todayIST]
+      );
+    }
+
+    await client.query('COMMIT');
+    res.json({
+      ok: true,
+      totalAssigned: assignedContactIds.length,
+      breakdown: selectedCallers.map((ca) => ({ id: ca.id, name: ca.name, count: ca.assignedCount })),
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
 app.post('/api/admin/callers/:id/assign-auto', requireAdmin, async (req, res) => {
   const id = Number(req.params.id);
   const count = Math.min(Math.max(Number(req.body?.count) || 10, 1), 100);

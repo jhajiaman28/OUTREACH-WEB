@@ -206,6 +206,7 @@ function renderCallers() {
     .map(
       (c) => `
       <tr>
+        <td>${c.is_active ? `<input type="checkbox" class="caller-chk" value="${c.id}" />` : ''}</td>
         <td><strong>${escapeHtml(c.name)}</strong> ${c.is_active ? '' : '<span class="badge badge-red">Inactive</span>'}</td>
         <td>${escapeHtml(c.gender)}</td>
         <td>${escapeHtml((c.segments || []).join(', '))}</td>
@@ -527,3 +528,44 @@ window.autoAssignCaller = async function (id, name) {
     showToast(err.message);
   }
 };
+
+$('selectAllCallersChk').addEventListener('change', (e) => {
+  document.querySelectorAll('.caller-chk').forEach((chk) => {
+    chk.checked = e.target.checked;
+  });
+});
+
+$('distributeBtn').addEventListener('click', async () => {
+  const callerIds = [...document.querySelectorAll('.caller-chk:checked')].map((c) => Number(c.value));
+  if (!callerIds.length) return showToast('Tick at least one active caller first.');
+  const poolMode = $('distributePoolSelect').value;
+  const label = poolMode === 'no_answer_only' ? 'No Answer + Not Called' : 'All Eligible (incl. Maybe)';
+  if (!confirm(`Distribute all unassigned "${label}" contacts evenly across ${callerIds.length} selected caller(s)?`)) {
+    return;
+  }
+  const btn = $('distributeBtn');
+  btn.disabled = true;
+  btn.textContent = 'Distributing...';
+  try {
+    const res = await adminApi('/api/admin/callers/distribute', {
+      method: 'POST',
+      body: JSON.stringify({ callerIds, poolMode }),
+    });
+    const parts = (res.breakdown || []).map((b) => `${escapeHtml(b.name)}: <strong>${b.count}</strong>`).join(' • ');
+    $('distributeResultBox').classList.remove('hidden');
+    $('distributeResultBox').innerHTML = `
+      <div class="history-box" style="border-left:4px solid #15803d; background:#f0fdf4;">
+        <strong style="color:#15803d;">✓ Distributed ${res.totalAssigned} contact(s)</strong>
+        <div style="margin-top:4px; font-size:13px;">${parts}</div>
+      </div>
+    `;
+    showToast(`Distributed ${res.totalAssigned} contact(s).`);
+    $('selectAllCallersChk').checked = false;
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Distribute Evenly';
+  }
+});

@@ -118,10 +118,26 @@
           <button id="urgentToggleBtn" class="btn btn-sm">OFF</button>
         </div>
 
+        <div class="card" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; justify-content:space-between;">
+          <div>
+            <strong>Distribute Contacts Evenly</strong>
+            <div class="muted">Tick callers below, pick a pool, and split matching contacts evenly.</div>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <select id="distributePoolSelect" style="width:auto; padding:6px 10px;">
+              <option value="no_answer_only">No Answer + Not Called only</option>
+              <option value="all_eligible">All Eligible (incl. Maybe)</option>
+            </select>
+            <button id="distributeBtn" class="btn btn-sm btn-primary">Distribute Evenly</button>
+          </div>
+        </div>
+        <div id="distributeResultBox" class="hidden" style="margin-bottom:12px;"></div>
+
         <div class="table-wrap" style="margin-bottom:14px;">
           <table>
             <thead>
               <tr>
+                <th style="width:32px;"><input type="checkbox" id="selectAllCallersChk" /></th>
                 <th>Caller</th>
                 <th>Gender</th>
                 <th>Allowed Segments</th>

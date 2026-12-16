@@ -186,11 +186,30 @@
       <!-- TAB 4: IMPORT / EXPORT -->
       <div id="panel_io" class="hidden">
         <div class="card">
-          <h3 style="margin:0 0 6px;">1-Click Excel Backup (.xlsx)</h3>
+          <h3 style="margin:0 0 6px;">Excel Reports & WhatsApp Summary</h3>
           <p class="muted" style="margin:0 0 12px;">
-            Downloads Contacts and Call Logs for the selected event with clean text-formatted 10-digit phone numbers.
+            Exports Net Assigned (after returns), Called, and Pending counts—or downloads the pre-16 Dec baseline separately.
           </p>
-          <button id="exportBtn" class="btn btn-green">Download .xlsx Workbook</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
+            <select id="exportModeSelect" style="flex:1; min-width:210px;">
+              <option value="today" selected>Today Only (Live Calling)</option>
+              <option value="range">Custom Date Range (From 16 Dec)</option>
+              <option value="pre_app">Pre-App Baseline (Before 16 Dec)</option>
+              <option value="all">Full Event Master (All Data)</option>
+            </select>
+            <div id="exportDateRangeWrap" class="hidden" style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <input type="date" id="exportFromDate" min="2026-12-16" style="width:auto;" />
+              <span class="muted">to</span>
+              <input type="date" id="exportToDate" min="2026-12-16" style="width:auto;" />
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button id="exportBtn" class="btn btn-green">Download .xlsx</button>
+            <button id="copySummaryBtn" class="btn btn-primary">Copy WhatsApp Summary</button>
+          </div>
+          <div id="waSummaryPreviewBox" class="hidden" style="margin-top:10px;">
+            <textarea id="waSummaryText" readonly style="min-height:130px; font-family:monospace; font-size:12px;"></textarea>
+          </div>
         </div>
 
         <div class="card">

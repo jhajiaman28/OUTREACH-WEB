@@ -418,9 +418,60 @@ $('startEventBtn').addEventListener('click', async () => {
   }
 });
 
-$('exportBtn').addEventListener('click', () => {
+function getTodayISTClient() {
+  return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+(function initExportDates() {
+  const today = getTodayISTClient();
+  const minDate = '2026-12-16';
+  const def = today < minDate ? minDate : today;
+  if ($('exportFromDate')) $('exportFromDate').value = def;
+  if ($('exportToDate')) $('exportToDate').value = def;
+})();
+
+$('exportModeSelect').addEventListener('change', (e) => {
+  $('exportDateRangeWrap').classList.toggle('hidden', e.target.value !== 'range');
+});
+
+function buildExportQueryParams() {
   const evId = $('filterEvent').value || dashboard?.selectedEventId || '';
-  window.location.href = `/api/admin/export?eventId=${encodeURIComponent(evId)}&pin=${encodeURIComponent(adminPin)}`;
+  const mode = $('exportModeSelect').value || 'today';
+  const qs = new URLSearchParams({ eventId: String(evId), mode });
+  if (mode === 'range') {
+    qs.set('from', $('exportFromDate').value || getTodayISTClient());
+    qs.set('to', $('exportToDate').value || getTodayISTClient());
+  }
+  return qs;
+}
+
+$('exportBtn').addEventListener('click', () => {
+  const qs = buildExportQueryParams();
+  qs.set('pin', adminPin);
+  window.location.href = `/api/admin/export?${qs.toString()}`;
+});
+
+$('copySummaryBtn').addEventListener('click', async () => {
+  const btn = $('copySummaryBtn');
+  btn.disabled = true;
+  btn.textContent = 'Building...';
+  try {
+    const qs = buildExportQueryParams();
+    const res = await adminApi(`/api/admin/report-summary?${qs.toString()}`);
+    $('waSummaryText').value = res.whatsappText || '';
+    $('waSummaryPreviewBox').classList.remove('hidden');
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(res.whatsappText || '');
+      showToast('WhatsApp summary copied!');
+    } else {
+      showToast('Summary ready below — tap to copy.');
+    }
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Copy WhatsApp Summary';
+  }
 });
 
 async function buildImportPayload() {

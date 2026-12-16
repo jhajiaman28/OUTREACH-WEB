@@ -2,7 +2,9 @@
   "name": "vsc-outreach-web-app",
   "version": "1.0.0",
   "description": "Standalone Phase 1 Outreach Web App (Vercel Hobby + Supabase PostgreSQL)",
-    "scripts": {
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
     "test": "node --test test/logic.test.js"
   },
   "dependencies": {

@@ -7,6 +7,7 @@ let lookupResults = [];
 let activeTab = 'pending';
 let loggingContact = null;
 let editingContact = null;
+let transferringContact = null;
 let selectedOutcome = '';
 
 const $ = (id) => document.getElementById(id);
@@ -103,6 +104,9 @@ async function selectCaller(id) {
 
 async function loadQueue() {
   if (!activeCallerId) return;
+  if (!$('cardsList').innerHTML.trim()) {
+    $('cardsList').innerHTML = '<div class="card center-box muted">Loading contacts...</div>';
+  }
   try {
     queueData = await api(`/api/caller/${activeCallerId}/queue`);
     $('eventBadge').textContent = queueData.activeEvent?.name || 'Active Event';
@@ -172,6 +176,7 @@ function renderContactCard(c, { isDoneCard = false, isLookup = false } = {}) {
           <div class="contact-name">
             ${escapeHtml(c.name)}
             <button class="link-btn" style="font-size:12px; margin-left:6px; font-weight:500;" onclick="openEditModal(${c.id})">Edit</button>
+            ${!isDoneCard && !isLookup && activeTab === 'pending' ? `<button class="link-btn" style="font-size:12px; margin-left:8px; font-weight:500; color:#1d4ed8;" onclick="openTransferModal(${c.id})">Transfer</button><button class="link-btn" style="font-size:12px; margin-left:8px; font-weight:500; color:#6b7280;" onclick="returnSingleContact(${c.id}, '${escapeHtml(c.name).replace(/'/g, "\\'")}')">Return</button>` : ''}
           </div>
           <div class="contact-phone">+91 ${escapeHtml(c.phone)}</div>
         </div>
@@ -436,11 +441,34 @@ $('pullBtn').addEventListener('click', async () => {
   }
 });
 
-$('returnRemainingBtn').addEventListener('click', async () => {
-  if (!confirm('Return your remaining uncalled contacts back to the pool for others?')) return;
+window.returnSingleContact = async function (contactId, name) {
+  if (!confirm(`Return "${name}" back to the unassigned pool?`)) return;
   try {
-    const res = await api(`/api/caller/${activeCallerId}/release`, { method: 'POST' });
-    showToast(`Returned ${res.releasedCount} contact(s) to the pool.`);
+    const res = await api(`/api/caller/${activeCallerId}/release`, {
+      method: 'POST',
+      body: JSON.stringify({ contactId }),
+    });
+    if (res.releasedCount > 0) showToast(`Returned ${name} to the pool.`);
+    await loadQueue();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+$('returnRemainingBtn').addEventListener('click', async () => {
+  const total = queueData.todayCalls.length;
+  const raw = prompt(
+    `How many latest pending calls do you want to return? (1 to ${total}, leave ${total} for all):`,
+    String(total)
+  );
+  if (raw === null) return;
+  const count = Math.min(Math.max(Math.floor(Number(raw)) || total, 1), total);
+  try {
+    const res = await api(`/api/caller/${activeCallerId}/release`, {
+      method: 'POST',
+      body: JSON.stringify({ count }),
+    });
+    showToast(`Returned ${res.releasedCount} latest contact(s) to the pool.`);
     await loadQueue();
   } catch (err) {
     showToast(err.message);
@@ -465,6 +493,51 @@ $('chkCallback').addEventListener('change', (e) => {
 $('closeLogModal').addEventListener('click', () => $('logModalBackdrop').classList.add('hidden'));
 $('closeEditModal').addEventListener('click', () => $('editModalBackdrop').classList.add('hidden'));
 $('closeHistoryModal').addEventListener('click', () => $('historyModalBackdrop').classList.add('hidden'));
+$('closeTransferModal').addEventListener('click', () => $('transferModalBackdrop').classList.add('hidden'));
+
+window.openTransferModal = function (contactId) {
+  const c = findContactById(contactId);
+  if (!c) return;
+  transferringContact = c;
+  const cSeg = String(c.segment || 'General').trim().toLowerCase();
+  const eligible = callers.filter((ca) => {
+    if (ca.id === activeCallerId) return false;
+    const segs = (ca.segments || ['General']).map((s) => String(s).trim().toLowerCase());
+    return segs.includes('any') || segs.includes('all') || segs.includes('*') || segs.includes(cSeg);
+  });
+  $('transferModalTitle').textContent = `Transfer: ${c.name}`;
+  const sel = $('transferCallerSelect');
+  if (!eligible.length) {
+    sel.innerHTML = '<option value="">No eligible callers available</option>';
+  } else {
+    sel.innerHTML = eligible
+      .map((ca) => `<option value="${ca.id}">${escapeHtml(ca.name)} (${ca.gender})</option>`)
+      .join('');
+  }
+  $('transferModalBackdrop').classList.remove('hidden');
+};
+
+$('confirmTransferBtn').addEventListener('click', async () => {
+  if (!transferringContact) return;
+  const targetCallerId = Number($('transferCallerSelect').value);
+  if (!targetCallerId) return showToast('Select an eligible caller.');
+  const btn = $('confirmTransferBtn');
+  btn.disabled = true;
+  try {
+    const res = await api(`/api/caller/${activeCallerId}/transfer`, {
+      method: 'POST',
+      body: JSON.stringify({ contactId: transferringContact.id, targetCallerId }),
+    });
+    $('transferModalBackdrop').classList.add('hidden');
+    showToast(`Transferred ${transferringContact.name} to ${res.targetName}.`);
+    transferringContact = null;
+    await loadQueue();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 $('saveEditContactBtn').addEventListener('click', async () => {
   if (!editingContact) return;

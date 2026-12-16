@@ -69,6 +69,7 @@ async function loadDashboard() {
     params.set('interested', String($('fInterested').checked));
     params.set('removeGroup', String($('fRemove').checked));
     params.set('priority', String($('fPriority').checked));
+    params.set('assignedOnly', String($('fAssigned').checked));
     params.set('showArchived', String($('fArchived').checked));
     params.set('search', $('filterSearch').value.trim());
 
@@ -218,7 +219,7 @@ function renderCallers() {
                  <button class="btn btn-sm btn-primary" onclick="autoAssignCaller(${c.id}, '${escapeHtml(c.name)}')">+ Assign</button>`
               : ''
           }
-          ${c.pending_today > 0 ? `<button class="btn btn-sm" onclick="releaseCaller(${c.id})">Release (${c.pending_today})</button>` : ''}
+          ${c.pending_today > 0 ? `<button class="btn btn-sm" onclick="releaseCaller(${c.id}, ${c.pending_today})">Release (${c.pending_today})</button>` : ''}
           <button class="btn btn-sm" onclick="toggleCallerActive(${c.id}, ${!c.is_active})">${c.is_active ? 'Deactivate' : 'Activate'}</button>
         </td>
       </tr>`
@@ -247,10 +248,19 @@ window.viewEvent = function (id) {
   loadDashboard();
 };
 
-window.releaseCaller = async function (id) {
+window.releaseCaller = async function (id, totalPending) {
+  const raw = prompt(
+    `Release how many latest pending contacts? (1 to ${totalPending}, leave ${totalPending} for all):`,
+    String(totalPending)
+  );
+  if (raw === null) return;
+  const count = Math.min(Math.max(Math.floor(Number(raw)) || totalPending, 1), totalPending);
   try {
-    const res = await adminApi(`/api/admin/callers/${id}/release`, { method: 'POST' });
-    showToast(`Released ${res.releasedCount} pending contact(s).`);
+    const res = await adminApi(`/api/admin/callers/${id}/release`, {
+      method: 'POST',
+      body: JSON.stringify({ count }),
+    });
+    showToast(`Released ${res.releasedCount} latest pending contact(s).`);
     await loadDashboard();
   } catch (err) {
     showToast(err.message);
@@ -326,6 +336,7 @@ $('bulkAssignBtn').addEventListener('click', () => {
   if (!callerId) return showToast('Choose a caller from the dropdown.');
   runBulk('assign_caller', { callerId });
 });
+$('bulkUnassignBtn').addEventListener('click', () => runBulk('unassign'));
 
 $('addContactBtn').addEventListener('click', async () => {
   try {

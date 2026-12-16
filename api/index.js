@@ -128,10 +128,10 @@ app.get('/health', async (_req, res) => {
 app.get('/api/bootstrap', requireSiteOpen, async (_req, res) => {
   try {
     const pool = getPool();
-    const activeEvent = await getActiveEvent(pool);
-    const callersRes = await pool.query(
-      'SELECT id, name, gender, segments FROM callers WHERE is_active = TRUE ORDER BY name ASC'
-    );
+    const [activeEvent, callersRes] = await Promise.all([
+      getActiveEvent(pool),
+      pool.query('SELECT id, name, gender, segments FROM callers WHERE is_active = TRUE ORDER BY name ASC'),
+    ]);
     res.json({
       activeEvent,
       callers: callersRes.rows,
@@ -219,70 +219,68 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
     const todayIST = getTodayIST();
     const activeEvent = await getActiveEvent(pool);
 
-    const assignedRes = await pool.query(
-      `SELECT id FROM contacts
-       WHERE assigned_caller_id = $1 AND assigned_date = $2 AND is_archived = FALSE
-       ORDER BY is_priority DESC, id ASC`,
-      [callerId, todayIST]
-    );
-
-    const doneTodayRes = await pool.query(
-      `SELECT DISTINCT ON (l.contact_id) l.contact_id, l.created_at
-       FROM call_logs l
-       WHERE l.caller_id = $1
-         AND (l.created_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date
-       ORDER BY l.contact_id, l.created_at DESC`,
-      [callerId, todayIST]
-    );
-
-    const callbackRes = await pool.query(
-      `SELECT DISTINCT ON (l.contact_id) l.id AS log_id, l.contact_id, l.callback_time, l.note, l.created_at
-       FROM call_logs l
-       JOIN contacts c ON c.id = l.contact_id
-       WHERE l.caller_id = $1
-         AND l.event_id = $2
-         AND l.callback_time IS NOT NULL
-         AND l.callback_done = FALSE
-         AND c.is_archived = FALSE
-       ORDER BY l.contact_id, l.created_at DESC`,
-      [callerId, activeEvent.id]
-    );
-
-    // Team Today: pending assigned today + calls logged today across all callers
-    const teamRes = await pool.query(
-      `SELECT * FROM (
-         SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
-                ca.id AS caller_id, ca.name AS caller_name,
-                'Pending' AS status,
-                NULL::text AS outcome,
-                FALSE AS is_interested,
-                FALSE AS remove_from_group,
-                ''::text AS note,
-                c.updated_at AS sort_time
-         FROM contacts c
-         JOIN callers ca ON ca.id = c.assigned_caller_id
-         WHERE c.assigned_date = $1 AND c.is_archived = FALSE
-
-         UNION ALL
-
-         (SELECT DISTINCT ON (l.contact_id, l.caller_id)
-                c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
-                ca.id AS caller_id, ca.name AS caller_name,
-                'Done' AS status,
-                l.outcome,
-                l.is_interested,
-                l.remove_from_group,
-                l.note,
-                l.created_at AS sort_time
+    const [assignedRes, doneTodayRes, callbackRes, teamRes] = await Promise.all([
+      pool.query(
+        `SELECT id FROM contacts
+         WHERE assigned_caller_id = $1 AND assigned_date = $2 AND is_archived = FALSE
+         ORDER BY is_priority DESC, id ASC`,
+        [callerId, todayIST]
+      ),
+      pool.query(
+        `SELECT DISTINCT ON (l.contact_id) l.contact_id, l.created_at
+         FROM call_logs l
+         WHERE l.caller_id = $1
+           AND (l.created_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date
+         ORDER BY l.contact_id, l.created_at DESC`,
+        [callerId, todayIST]
+      ),
+      pool.query(
+        `SELECT DISTINCT ON (l.contact_id) l.id AS log_id, l.contact_id, l.callback_time, l.note, l.created_at
          FROM call_logs l
          JOIN contacts c ON c.id = l.contact_id
-         JOIN callers ca ON ca.id = l.caller_id
-         WHERE (l.created_at AT TIME ZONE 'Asia/Kolkata')::date = $1::date
-         ORDER BY l.contact_id, l.caller_id, l.created_at DESC)
-       ) t
-       ORDER BY (t.status = 'Pending') DESC, t.sort_time DESC`,
-      [todayIST]
-    );
+         WHERE l.caller_id = $1
+           AND l.event_id = $2
+           AND l.callback_time IS NOT NULL
+           AND l.callback_done = FALSE
+           AND c.is_archived = FALSE
+         ORDER BY l.contact_id, l.created_at DESC`,
+        [callerId, activeEvent.id]
+      ),
+      pool.query(
+        `SELECT * FROM (
+           SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
+                  ca.id AS caller_id, ca.name AS caller_name,
+                  'Pending' AS status,
+                  NULL::text AS outcome,
+                  FALSE AS is_interested,
+                  FALSE AS remove_from_group,
+                  ''::text AS note,
+                  c.updated_at AS sort_time
+           FROM contacts c
+           JOIN callers ca ON ca.id = c.assigned_caller_id
+           WHERE c.assigned_date = $1 AND c.is_archived = FALSE
+
+           UNION ALL
+
+           (SELECT DISTINCT ON (l.contact_id, l.caller_id)
+                  c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
+                  ca.id AS caller_id, ca.name AS caller_name,
+                  'Done' AS status,
+                  l.outcome,
+                  l.is_interested,
+                  l.remove_from_group,
+                  l.note,
+                  l.created_at AS sort_time
+           FROM call_logs l
+           JOIN contacts c ON c.id = l.contact_id
+           JOIN callers ca ON ca.id = l.caller_id
+           WHERE (l.created_at AT TIME ZONE 'Asia/Kolkata')::date = $1::date
+           ORDER BY l.contact_id, l.caller_id, l.created_at DESC)
+         ) t
+         ORDER BY (t.status = 'Pending') DESC, t.sort_time DESC`,
+        [todayIST]
+      ),
+    ]);
 
     const assignedIds = assignedRes.rows.map((r) => r.id);
     const doneIds = doneTodayRes.rows
@@ -501,19 +499,97 @@ app.post('/api/caller/:callerId/log', requireSiteOpen, async (req, res) => {
   }
 });
 
-// Caller returns remaining calls
+// Caller returns specific contact, latest N contacts, or all remaining calls
 app.post('/api/caller/:callerId/release', requireSiteOpen, async (req, res) => {
   try {
     const callerId = Number(req.params.callerId);
+    const contactId = Number(req.body?.contactId);
+    const count = Number(req.body?.count);
     const pool = getPool();
     const todayIST = getTodayIST();
-    const result = await pool.query(
-      `UPDATE contacts
-       SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
-       WHERE assigned_caller_id = $1 AND assigned_date = $2`,
-      [callerId, todayIST]
-    );
+
+    let result;
+    if (Number.isInteger(contactId) && contactId > 0) {
+      result = await pool.query(
+        `UPDATE contacts
+         SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
+         WHERE id = $1 AND assigned_caller_id = $2 AND assigned_date = $3`,
+        [contactId, callerId, todayIST]
+      );
+    } else if (Number.isInteger(count) && count > 0) {
+      result = await pool.query(
+        `WITH to_release AS (
+           SELECT id FROM contacts
+           WHERE assigned_caller_id = $1 AND assigned_date = $2
+           ORDER BY updated_at DESC, id DESC
+           LIMIT $3
+         )
+         UPDATE contacts c
+         SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
+         FROM to_release tr
+         WHERE c.id = tr.id`,
+        [callerId, todayIST, count]
+      );
+    } else {
+      result = await pool.query(
+        `UPDATE contacts
+         SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
+         WHERE assigned_caller_id = $1 AND assigned_date = $2`,
+        [callerId, todayIST]
+      );
+    }
     res.json({ ok: true, releasedCount: result.rowCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Caller transfers a single pending contact to another eligible active caller
+app.post('/api/caller/:callerId/transfer', requireSiteOpen, async (req, res) => {
+  try {
+    const callerId = Number(req.params.callerId);
+    const contactId = Number(req.body?.contactId);
+    const targetCallerId = Number(req.body?.targetCallerId);
+    if (!Number.isInteger(callerId) || !Number.isInteger(contactId) || !Number.isInteger(targetCallerId)) {
+      return res.status(400).json({ error: 'Invalid transfer parameters.' });
+    }
+    if (callerId === targetCallerId) {
+      return res.status(400).json({ error: 'Select a different caller.' });
+    }
+
+    const pool = getPool();
+    const todayIST = getTodayIST();
+
+    const [contactRes, targetRes] = await Promise.all([
+      pool.query(
+        'SELECT id, name, segment FROM contacts WHERE id = $1 AND assigned_caller_id = $2 AND assigned_date = $3 AND is_archived = FALSE',
+        [contactId, callerId, todayIST]
+      ),
+      pool.query(
+        'SELECT id, name, segments, is_active FROM callers WHERE id = $1 AND is_active = TRUE',
+        [targetCallerId]
+      ),
+    ]);
+
+    const contact = contactRes.rows[0];
+    if (!contact) return res.status(404).json({ error: 'Contact is not in your pending list today.' });
+    const target = targetRes.rows[0];
+    if (!target) return res.status(404).json({ error: 'Target caller not found or inactive.' });
+
+    const lowerSegs = (target.segments || ['General']).map((s) => String(s).trim().toLowerCase());
+    const allowAny = lowerSegs.includes('any') || lowerSegs.includes('all') || lowerSegs.includes('*');
+    const cSeg = String(contact.segment || 'General').trim().toLowerCase();
+    if (!allowAny && !lowerSegs.includes(cSeg)) {
+      return res.status(400).json({ error: `${target.name} is not allowed to receive ${contact.segment} contacts.` });
+    }
+
+    await pool.query(
+      `UPDATE contacts
+       SET assigned_caller_id = $1, assigned_date = $2::date, updated_at = NOW()
+       WHERE id = $3`,
+      [targetCallerId, todayIST, contactId]
+    );
+    res.json({ ok: true, targetName: target.name });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -610,6 +686,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       interested = 'false',
       removeGroup = 'false',
       priority = 'false',
+      assignedOnly = 'false',
       showArchived = 'false',
       search = '',
     } = req.query;
@@ -623,6 +700,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       if (interested === 'true' && !c.event_interested) return false;
       if (removeGroup === 'true' && !c.event_remove_group) return false;
       if (priority === 'true' && !c.is_priority) return false;
+      if (assignedOnly === 'true' && !c.assigned_caller_name) return false;
       if (q) {
         const hay = `${c.name} ${c.phone} ${c.segment} ${c.event_note || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -889,13 +967,31 @@ app.post('/api/admin/callers/:id/assign-auto', requireAdmin, async (req, res) =>
 app.post('/api/admin/callers/:id/release', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
+    const count = Number(req.body?.count);
     const pool = getPool();
-    const result = await pool.query(
-      `UPDATE contacts
-       SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
-       WHERE assigned_caller_id = $1`,
-      [id]
-    );
+    let result;
+    if (Number.isInteger(count) && count > 0) {
+      result = await pool.query(
+        `WITH to_release AS (
+           SELECT id FROM contacts
+           WHERE assigned_caller_id = $1
+           ORDER BY updated_at DESC, id DESC
+           LIMIT $2
+         )
+         UPDATE contacts c
+         SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
+         FROM to_release tr
+         WHERE c.id = tr.id`,
+        [id, count]
+      );
+    } else {
+      result = await pool.query(
+        `UPDATE contacts
+         SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
+         WHERE assigned_caller_id = $1`,
+        [id]
+      );
+    }
     res.json({ ok: true, releasedCount: result.rowCount });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -951,6 +1047,11 @@ app.post('/api/admin/contacts/bulk', requireAdmin, async (req, res) => {
       await pool.query(
         'UPDATE contacts SET assigned_caller_id = $1, assigned_date = $2::date, updated_at = NOW() WHERE id = ANY($3::int[]) AND is_archived = FALSE',
         [cId, todayIST, ids]
+      );
+    } else if (action === 'unassign') {
+      await pool.query(
+        'UPDATE contacts SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW() WHERE id = ANY($1::int[])',
+        [ids]
       );
     } else {
       return res.status(400).json({ error: 'Unknown bulk action.' });

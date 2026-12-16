@@ -86,24 +86,28 @@
           </div>
 
           <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; padding-top:10px; border-top:1px solid var(--border);">
-            <button id="bulkPriorityBtn" class="btn btn-sm">★ Mark Priority</button>
-            <button id="bulkUnpriorityBtn" class="btn btn-sm">Remove Priority</button>
-            <select id="bulkCallerSelect" style="width:auto; padding:6px 10px;"></select>
-            <button id="bulkAssignBtn" class="btn btn-sm btn-primary">Assign Selected</button>
-            <button id="bulkUnassignBtn" class="btn btn-sm">Unassign Selected</button>
-            <select id="bulkBatchSelect" style="width:auto; padding:6px 10px;">
-              <option value="">Set Batch...</option>
-              <option value="P2">P2</option>
-              <option value="Q2">Q2</option>
-              <option value="R2">R2</option>
-              <option value="S2">S2</option>
-              <option value="T2">T2</option>
-              <option value="U2">U2</option>
-              <option value="HBTU">HBTU</option>
-              <option value="__CLEAR__">Clear Batch</option>
-            </select>
-            <button id="bulkBatchBtn" class="btn btn-sm">Apply Batch</button>
-            <button id="bulkArchiveBtn" class="btn btn-sm btn-danger">Archive Selected</button>
+            <div style="display:inline-flex; gap:6px; align-items:center;">
+              <select id="bulkCallerSelect" style="width:auto; padding:6px 10px;"></select>
+              <button id="bulkAssignBtn" class="btn btn-sm btn-primary">Assign</button>
+            </div>
+            <div style="display:inline-flex; gap:6px; align-items:center;">
+              <select id="bulkBatchSelect" style="width:auto; padding:6px 10px;">
+                <option value="">Set Batch...</option>
+                <option value="P2">P2</option>
+                <option value="Q2">Q2</option>
+                <option value="R2">R2</option>
+                <option value="S2">S2</option>
+                <option value="T2">T2</option>
+                <option value="U2">U2</option>
+                <option value="HBTU">HBTU</option>
+                <option value="__CLEAR__">Clear Batch</option>
+              </select>
+              <button id="bulkBatchBtn" class="btn btn-sm">Apply Batch</button>
+            </div>
+            <button id="bulkPriorityBtn" class="btn btn-sm">★ Priority</button>
+            <button id="bulkUnpriorityBtn" class="btn btn-sm">Unstar</button>
+            <button id="bulkUnassignBtn" class="btn btn-sm">Unassign</button>
+            <button id="bulkArchiveBtn" class="btn btn-sm btn-danger">Archive</button>
           </div>
         </div>
 
@@ -163,38 +167,38 @@
           <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:8px;">
             <select id="prioRank1">
               <option value="">1st Priority...</option>
-              <option value="HBTU">HBTU</option>
-              <option value="GSVM">GSVM (All)</option>
-              <option value="T2">T2</option>
-              <option value="S2">S2</option>
-              <option value="R2">R2</option>
-              <option value="Q2">Q2</option>
               <option value="P2">P2</option>
+              <option value="Q2">Q2</option>
+              <option value="R2">R2</option>
+              <option value="S2">S2</option>
+              <option value="T2">T2</option>
               <option value="U2">U2</option>
+              <option value="GSVM">GSVM (All)</option>
+              <option value="HBTU">HBTU</option>
               <option value="General">General</option>
             </select>
             <select id="prioRank2">
               <option value="">2nd Priority...</option>
-              <option value="HBTU">HBTU</option>
-              <option value="GSVM">GSVM (All)</option>
-              <option value="T2">T2</option>
-              <option value="S2">S2</option>
-              <option value="R2">R2</option>
-              <option value="Q2">Q2</option>
               <option value="P2">P2</option>
+              <option value="Q2">Q2</option>
+              <option value="R2">R2</option>
+              <option value="S2">S2</option>
+              <option value="T2">T2</option>
               <option value="U2">U2</option>
+              <option value="GSVM">GSVM (All)</option>
+              <option value="HBTU">HBTU</option>
               <option value="General">General</option>
             </select>
             <select id="prioRank3">
               <option value="">3rd Priority...</option>
-              <option value="HBTU">HBTU</option>
-              <option value="GSVM">GSVM (All)</option>
-              <option value="T2">T2</option>
-              <option value="S2">S2</option>
-              <option value="R2">R2</option>
-              <option value="Q2">Q2</option>
               <option value="P2">P2</option>
+              <option value="Q2">Q2</option>
+              <option value="R2">R2</option>
+              <option value="S2">S2</option>
+              <option value="T2">T2</option>
               <option value="U2">U2</option>
+              <option value="GSVM">GSVM (All)</option>
+              <option value="HBTU">HBTU</option>
               <option value="General">General</option>
             </select>
           </div>
@@ -218,11 +222,11 @@
             <span class="muted" style="font-size:12px;">Target Filter (optional):</span>
             <select id="ruleBatchSelect" style="width:auto; padding:6px 8px;">
               <option value="ALL">All Batches</option>
-              <option value="T2">T2</option>
-              <option value="S2">S2</option>
-              <option value="R2">R2</option>
-              <option value="Q2">Q2</option>
               <option value="P2">P2</option>
+              <option value="Q2">Q2</option>
+              <option value="R2">R2</option>
+              <option value="S2">S2</option>
+              <option value="T2">T2</option>
               <option value="U2">U2</option>
               <option value="GSVM">GSVM (All)</option>
               <option value="HBTU">HBTU</option>

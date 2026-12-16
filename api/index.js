@@ -821,6 +821,130 @@ async function parseUploadPayload(body) {
   if (body?.xlsxBase64) {
     const buffer = Buffer.from(body.xlsxBase64, 'base64');
     const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+    const ws = wb.worksheets[0];
+    if (!ws) return [];
+    const rows = [];
+    ws.eachRow((row, rowNumber) => {
+      const vals = row.values.slice(1).map((v) => (v && typeof v === 'object' && v.text ? v.text : v));
+      if (rowNumber === 1) {
+        const joined = vals.join(' ').toLowerCase();
+        if (joined.includes('phone') || joined.includes('mobile') || joined.includes('name')) return;
+      }
+      const name = String(vals[0] || '').trim() || 'Unnamed Contact';
+      const rawPhone = String(vals[1] || '').trim();
+      const phone = normalizePhone(rawPhone);
+      const gender = normalizeGender(vals[2]);
+      const segment = normalizeSegment(vals[3]);
+      const importedHistory = String(vals[4] || '').trim();
+      if (!name && !rawPhone) return;
+      rows.push({ rowNumber, name, rawPhone, phone, gender, segment, importedHistory });
+    });
+    return rows;
+  }
+  return parsePastedContacts(body?.text || '');
+}
+
+app.post('/api/admin/import/preview', requireAdmin, async (req, res) => {
+  try {
+    const rows = await parseUploadPayload(req.body);
+    const pool = getPool();
+    const existingRes = await pool.query('SELECT phone FROM contacts');
+    const existingSet = new Set(existingRes.rows.map((r) => r.phone));
+    const preview = buildImportPreview(rows, existingSet);
+    res.json({
+      totalRows: preview.totalRows,
+      validCount: preview.validCount,
+      duplicatesSkipped: preview.duplicatesSkipped,
+      invalidPhones: preview.invalidPhones,
+      missingGender: preview.missingGender,
+      sampleValid: preview.sampleValid,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/import/commit', requireAdmin, async (req, res) => {
+  try {
+    const rows = await parseUploadPayload(req.body);
+    const pool = getPool();
+    const existingRes = await pool.query('SELECT phone FROM contacts');
+    const existingSet = new Set(existingRes.rows.map((r) => r.phone));
+    const preview = buildImportPreview(rows, existingSet);
+
+    if (!preview.validRows.length) {
+      return res.json({ ok: true, inserted: 0, duplicatesSkipped: preview.duplicatesSkipped });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      let inserted = 0;
+      for (const r of preview.validRows) {
+        const ins = await client.query(
+          `INSERT INTO contacts (name, phone, gender, segment, imported_history)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (phone) DO NOTHING`,
+          [r.name, r.phone, r.gender, r.segment, r.importedHistory]
+        );
+        inserted += ins.rowCount;
+      }
+      await client.query('COMMIT');
+      res.json({
+        ok: true,
+        inserted,
+        duplicatesSkipped: preview.duplicatesSkipped,
+        invalidPhones: preview.invalidPhones,
+        missingGender: preview.missingGender,
+      });
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/admin/export', requireAdmin, async (req, res) => {
+  try {
+    const pool = getPool();
+    const activeEvent = await getActiveEvent(pool);
+    const eventId = Number(req.query.eventId) || activeEvent.id;
+
+    const contactsRes = await pool.query(
+      `SELECT c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
+              lc.name AS last_caller, ll.outcome, ll.is_interested, ll.remove_from_group,
+              ll.note, c.imported_history
+       FROM contacts c
+       LEFT JOIN callers lc ON lc.id = c.last_caller_id
+       LEFT JOIN LATERAL (
+         SELECT outcome, is_interested, remove_from_group, note
+         FROM call_logs
+         WHERE contact_id = c.id AND event_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) ll ON TRUE
+       ORDER BY c.is_archived ASC, c.is_priority DESC, c.id ASC`,
+      [eventId]
+    );
+
+    const logsRes = await pool.query(
+      `SELECT e.name AS event_name, c.name AS contact_name, c.phone, ca.name AS caller_name,
+              l.outcome, l.is_interested, l.remove_from_group, l.callback_time, l.note, l.created_at
+       FROM call_logs l
+       JOIN events e ON e.id = l.event_id
+       JOIN contacts c ON c.id = l.contact_id
+       LEFT JOIN callers ca ON ca.id = l.caller_id
+       WHERE l.event_id = $1
+       ORDER BY l.created_at DESC`,
+      [eventId]
+    );
+
+    const wb = new ExcelJS.Workbook();
     const NAVY_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A5F' } };
     const HEADER_FONT = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
     const THIN_BORDER = {

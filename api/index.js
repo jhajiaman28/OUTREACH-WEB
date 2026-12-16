@@ -821,179 +821,156 @@ async function parseUploadPayload(body) {
   if (body?.xlsxBase64) {
     const buffer = Buffer.from(body.xlsxBase64, 'base64');
     const wb = new ExcelJS.Workbook();
-    await wb.xlsx.load(buffer);
-    const ws = wb.worksheets[0];
-    if (!ws) return [];
-    const rows = [];
-    ws.eachRow((row, rowNumber) => {
-      const vals = row.values.slice(1).map((v) => (v && typeof v === 'object' && v.text ? v.text : v));
-      if (rowNumber === 1) {
-        const joined = vals.join(' ').toLowerCase();
-        if (joined.includes('phone') || joined.includes('mobile') || joined.includes('name')) return;
+    const NAVY_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A5F' } };
+    const HEADER_FONT = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
+    const THIN_BORDER = {
+      top: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+      bottom: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+      left: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+      right: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+    };
+    const OUTCOME_COLORS = {
+      Confirmed: 'FFDCFCE7',
+      Maybe: 'FFFEF3C7',
+      'Busy/Outstation': 'FFDBEAFE',
+      'No Answer': 'FFF3F4F6',
+      'Not Interested': 'FFFEE2E2',
+      'Not Called': 'FFFFFFFF',
+    };
+
+    const styleHeaderRow = (ws, colCount) => {
+      const hr = ws.getRow(1);
+      hr.height = 26;
+      for (let i = 1; i <= colCount; i += 1) {
+        const cell = hr.getCell(i);
+        cell.fill = NAVY_FILL;
+        cell.font = HEADER_FONT;
+        cell.alignment = { vertical: 'middle', horizontal: 'left' };
       }
-      const name = String(vals[0] || '').trim() || 'Unnamed Contact';
-      const rawPhone = String(vals[1] || '').trim();
-      const phone = normalizePhone(rawPhone);
-      const gender = normalizeGender(vals[2]);
-      const segment = normalizeSegment(vals[3]);
-      const importedHistory = String(vals[4] || '').trim();
-      if (!name && !rawPhone) return;
-      rows.push({ rowNumber, name, rawPhone, phone, gender, segment, importedHistory });
-    });
-    return rows;
-  }
-  return parsePastedContacts(body?.text || '');
-}
+      ws.views = [{ state: 'frozen', ySplit: 1 }];
+      ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: colCount } };
+    };
 
-app.post('/api/admin/import/preview', requireAdmin, async (req, res) => {
-  try {
-    const rows = await parseUploadPayload(req.body);
-    const pool = getPool();
-    const existingRes = await pool.query('SELECT phone FROM contacts');
-    const existingSet = new Set(existingRes.rows.map((r) => r.phone));
-    const preview = buildImportPreview(rows, existingSet);
-    res.json({
-      totalRows: preview.totalRows,
-      validCount: preview.validCount,
-      duplicatesSkipped: preview.duplicatesSkipped,
-      invalidPhones: preview.invalidPhones,
-      missingGender: preview.missingGender,
-      sampleValid: preview.sampleValid,
-    });
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.post('/api/admin/import/commit', requireAdmin, async (req, res) => {
-  try {
-    const rows = await parseUploadPayload(req.body);
-    const pool = getPool();
-    const existingRes = await pool.query('SELECT phone FROM contacts');
-    const existingSet = new Set(existingRes.rows.map((r) => r.phone));
-    const preview = buildImportPreview(rows, existingSet);
-
-    if (!preview.validRows.length) {
-      return res.json({ ok: true, inserted: 0, duplicatesSkipped: preview.duplicatesSkipped });
+    // Tab 1: Executive Summary
+    const summaryCounts = {
+      Confirmed: 0,
+      Maybe: 0,
+      'Busy/Outstation': 0,
+      'No Answer': 0,
+      'Not Interested': 0,
+      'Not Called': 0,
+    };
+    let interestedTotal = 0;
+    let removeGroupTotal = 0;
+    let activeTotal = 0;
+    for (const c of contactsRes.rows) {
+      if (c.is_archived) continue;
+      activeTotal += 1;
+      const key = c.outcome || 'Not Called';
+      if (summaryCounts[key] !== undefined) summaryCounts[key] += 1;
+      if (c.is_interested) interestedTotal += 1;
+      if (c.remove_from_group) removeGroupTotal += 1;
     }
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      let inserted = 0;
-      for (const r of preview.validRows) {
-        const ins = await client.query(
-          `INSERT INTO contacts (name, phone, gender, segment, imported_history)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (phone) DO NOTHING`,
-          [r.name, r.phone, r.gender, r.segment, r.importedHistory]
-        );
-        inserted += ins.rowCount;
-      }
-      await client.query('COMMIT');
-      res.json({
-        ok: true,
-        inserted,
-        duplicatesSkipped: preview.duplicatesSkipped,
-        invalidPhones: preview.invalidPhones,
-        missingGender: preview.missingGender,
+    const wsSum = wb.addWorksheet('Summary');
+    wsSum.columns = [
+      { header: 'Category', key: 'cat', width: 26 },
+      { header: 'Count', key: 'count', width: 12 },
+      { header: '% of Active', key: 'pct', width: 14 },
+    ];
+    styleHeaderRow(wsSum, 3);
+    const pctStr = (n) => (activeTotal ? `${((n / activeTotal) * 100).toFixed(1)}%` : '0.0%');
+    for (const [label, count] of Object.entries(summaryCounts)) {
+      const r = wsSum.addRow({ cat: label, count, pct: pctStr(count) });
+      r.height = 22;
+      const fillArgb = OUTCOME_COLORS[label] || 'FFFFFFFF';
+      r.eachCell((cell) => {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
+        cell.border = THIN_BORDER;
+        cell.alignment = { vertical: 'middle' };
       });
-    } catch (e) {
-      await client.query('ROLLBACK');
-      throw e;
-    } finally {
-      client.release();
     }
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
+    const totRow = wsSum.addRow({ cat: 'Total Active Contacts', count: activeTotal, pct: '100.0%' });
+    totRow.height = 24;
+    totRow.font = { bold: true };
+    totRow.eachCell((cell) => {
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+      cell.border = THIN_BORDER;
+      cell.alignment = { vertical: 'middle' };
+    });
+    wsSum.addRow({});
+    const intRow = wsSum.addRow({ cat: 'Interested in Future Events', count: interestedTotal, pct: pctStr(interestedTotal) });
+    const remRow = wsSum.addRow({ cat: 'Flagged: Remove from Group', count: removeGroupTotal, pct: pctStr(removeGroupTotal) });
+    [intRow, remRow].forEach((r) => {
+      r.height = 22;
+      r.eachCell((cell) => {
+        cell.border = THIN_BORDER;
+        cell.alignment = { vertical: 'middle' };
+      });
+    });
 
-app.get('/api/admin/export', requireAdmin, async (req, res) => {
-  try {
-    const pool = getPool();
-    const activeEvent = await getActiveEvent(pool);
-    const eventId = Number(req.query.eventId) || activeEvent.id;
-
-    const contactsRes = await pool.query(
-      `SELECT c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
-              lc.name AS last_caller, ll.outcome, ll.is_interested, ll.remove_from_group,
-              ll.note, c.imported_history
-       FROM contacts c
-       LEFT JOIN callers lc ON lc.id = c.last_caller_id
-       LEFT JOIN LATERAL (
-         SELECT outcome, is_interested, remove_from_group, note
-         FROM call_logs
-         WHERE contact_id = c.id AND event_id = $1
-         ORDER BY created_at DESC
-         LIMIT 1
-       ) ll ON TRUE
-       ORDER BY c.is_archived ASC, c.is_priority DESC, c.id ASC`,
-      [eventId]
-    );
-
-    const logsRes = await pool.query(
-      `SELECT e.name AS event_name, c.name AS contact_name, c.phone, ca.name AS caller_name,
-              l.outcome, l.is_interested, l.remove_from_group, l.callback_time, l.note, l.created_at
-       FROM call_logs l
-       JOIN events e ON e.id = l.event_id
-       JOIN contacts c ON c.id = l.contact_id
-       LEFT JOIN callers ca ON ca.id = l.caller_id
-       WHERE l.event_id = $1
-       ORDER BY l.created_at DESC`,
-      [eventId]
-    );
-
-    const wb = new ExcelJS.Workbook();
+    // Tab 2: Contacts
     const ws1 = wb.addWorksheet('Contacts');
     ws1.columns = [
-      { header: 'Name', key: 'name', width: 22 },
+      { header: 'Name', key: 'name', width: 24 },
       { header: 'Phone', key: 'phone', width: 15 },
-      { header: 'Gender', key: 'gender', width: 10 },
+      { header: 'Gender', key: 'gender', width: 11 },
       { header: 'Segment', key: 'segment', width: 14 },
       { header: 'Priority', key: 'priority', width: 10 },
       { header: 'Archived', key: 'archived', width: 10 },
-      { header: 'Outcome', key: 'outcome', width: 16 },
+      { header: 'Outcome', key: 'outcome', width: 17 },
       { header: 'Interested', key: 'interested', width: 12 },
       { header: 'Remove Group', key: 'remove', width: 14 },
       { header: 'Last Caller', key: 'lastCaller', width: 18 },
-      { header: 'Latest Note', key: 'note', width: 32 },
-      { header: 'Imported History', key: 'imported', width: 32 },
+      { header: 'Latest Note', key: 'note', width: 38 },
+      { header: 'Imported History', key: 'imported', width: 42 },
     ];
-    ws1.getRow(1).font = { bold: true };
+    styleHeaderRow(ws1, 12);
     ws1.getColumn('phone').numFmt = '@';
 
     for (const c of contactsRes.rows) {
-      ws1.addRow({
+      const outcomeLabel = c.outcome || 'Not Called';
+      const row = ws1.addRow({
         name: c.name,
         phone: String(c.phone),
         gender: c.gender,
         segment: c.segment,
         priority: c.is_priority ? 'Yes' : 'No',
         archived: c.is_archived ? 'Yes' : 'No',
-        outcome: c.outcome || 'Not Called',
+        outcome: outcomeLabel,
         interested: c.is_interested ? 'Yes' : '',
         remove: c.remove_from_group ? 'Yes' : '',
         lastCaller: c.last_caller || '',
         note: c.note || '',
         imported: c.imported_history || '',
       });
+      const longestText = Math.max(String(c.note || '').length, String(c.imported_history || '').length);
+      row.height = longestText > 120 ? 44 : longestText > 55 ? 30 : 22;
+      const fillArgb = c.remove_from_group
+        ? 'FFFEE2E2'
+        : (OUTCOME_COLORS[outcomeLabel] || 'FFFFFFFF');
+      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
+        cell.border = THIN_BORDER;
+        cell.alignment = { vertical: 'middle', wrapText: colNum >= 11 };
+      });
     }
 
+    // Tab 3: Call Logs
     const ws2 = wb.addWorksheet('Call Logs');
     ws2.columns = [
-      { header: 'Event', key: 'event', width: 20 },
-      { header: 'Contact', key: 'contact', width: 22 },
+      { header: 'Event', key: 'event', width: 22 },
+      { header: 'Contact', key: 'contact', width: 24 },
       { header: 'Phone', key: 'phone', width: 15 },
       { header: 'Caller', key: 'caller', width: 18 },
-      { header: 'Outcome', key: 'outcome', width: 16 },
+      { header: 'Outcome', key: 'outcome', width: 17 },
       { header: 'Interested', key: 'interested', width: 12 },
       { header: 'Remove Group', key: 'remove', width: 14 },
-      { header: 'Callback Time', key: 'callback', width: 14 },
-      { header: 'Note', key: 'note', width: 36 },
-      { header: 'Logged At (IST)', key: 'createdAt', width: 22 },
+      { header: 'Callback Time', key: 'callback', width: 15 },
+      { header: 'Note', key: 'note', width: 42 },
+      { header: 'Logged At (IST)', key: 'createdAt', width: 20 },
     ];
-    ws2.getRow(1).font = { bold: true };
+    styleHeaderRow(ws2, 10);
     ws2.getColumn('phone').numFmt = '@';
 
     for (const l of logsRes.rows) {
@@ -1001,7 +978,7 @@ app.get('/api/admin/export', requireAdmin, async (req, res) => {
         .toISOString()
         .replace('T', ' ')
         .slice(0, 16);
-      ws2.addRow({
+      const row = ws2.addRow({
         event: l.event_name,
         contact: l.contact_name,
         phone: String(l.phone),
@@ -1012,6 +989,17 @@ app.get('/api/admin/export', requireAdmin, async (req, res) => {
         callback: l.callback_time || '',
         note: l.note || '',
         createdAt: istStr,
+      });
+      row.height = String(l.note || '').length > 60 ? 32 : 22;
+      const fillArgb = l.remove_from_group
+        ? 'FFFEE2E2'
+        : (OUTCOME_COLORS[l.outcome] || 'FFFFFFFF');
+      row.eachCell({ includeEmpty: true }, (cell, colNum) => {
+        if (colNum === 5 || l.remove_from_group) {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
+        }
+        cell.border = THIN_BORDER;
+        cell.alignment = { vertical: 'middle', wrapText: colNum === 9 };
       });
     }
 

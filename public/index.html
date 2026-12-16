@@ -29,12 +29,22 @@
 
     <!-- Main Caller Workspace -->
     <div id="workspaceSection" class="hidden">
-      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px; flex-wrap:wrap;">
-        <div class="tabs" style="margin-bottom:0;">
-          <button id="tabToday" class="tab-btn active">Today's Calls (<span id="todayCount">0</span>)</button>
-          <button id="tabCallbacks" class="tab-btn callback-tab hidden">Callbacks (<span id="cbCount">0</span>)</button>
-        </div>
-        <span class="muted">Done today: <strong id="doneTodayCount">0</strong></span>
+      <!-- Instant Phone / Name Lookup Bar -->
+      <div style="display:flex; gap:8px; margin-bottom:12px;">
+        <input type="text" id="quickLookupInput" placeholder="Quick lookup: paste phone or name..." />
+        <button id="clearLookupBtn" class="btn btn-sm hidden">Clear</button>
+      </div>
+      <div id="lookupResultsBox" class="hidden" style="margin-bottom:14px;"></div>
+
+      <div class="tabs">
+        <button id="tabPending" class="tab-btn active">Pending (<span id="pendingCount">0</span>)</button>
+        <button id="tabDone" class="tab-btn">Done (<span id="doneCount">0</span>)</button>
+        <button id="tabCallbacks" class="tab-btn callback-tab hidden">Callbacks (<span id="cbCount">0</span>)</button>
+        <button id="tabTeam" class="tab-btn">Team (<span id="teamCount">0</span>)</button>
+      </div>
+
+      <div id="teamFilterWrap" class="hidden" style="margin-bottom:10px;">
+        <select id="teamCallerFilter"></select>
       </div>
 
       <button id="pullBtn" class="btn btn-primary btn-full" style="margin-bottom:14px;">
@@ -78,7 +88,7 @@
 
       <label class="checkbox-row">
         <input type="checkbox" id="chkRemoveGroup" />
-        <span style="color:#b91c1c;">Remove from group &amp; archive</span>
+        <span style="color:#b91c1c;">Remove from group</span>
       </label>
 
       <label class="checkbox-row">
@@ -97,6 +107,29 @@
       </div>
 
       <button id="saveLogBtn" class="btn btn-green btn-full">Save Call Log</button>
+    </div>
+  </div>
+
+  <!-- Edit Contact Name / Gender Modal -->
+  <div id="editModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title">Edit Contact</div>
+        <button id="closeEditModal" class="btn btn-sm">Close</button>
+      </div>
+      <div style="margin-bottom:10px;">
+        <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Full Name</label>
+        <input type="text" id="editContactNameInput" />
+      </div>
+      <div style="margin-bottom:14px;">
+        <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Gender</label>
+        <select id="editContactGenderInput">
+          <option value="Unknown">Unknown</option>
+          <option value="Male">Male</option>
+          <option value="Female">Female</option>
+        </select>
+      </div>
+      <button id="saveEditContactBtn" class="btn btn-primary btn-full">Save Changes</button>
     </div>
   </div>
 

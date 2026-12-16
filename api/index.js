@@ -125,7 +125,74 @@ app.get('/api/bootstrap', async (_req, res) => {
   }
 });
 
-// Caller queue (Today's Calls + Callbacks)
+// Instant phone / name lookup (for incoming callbacks)
+app.get('/api/lookup', async (req, res) => {
+  try {
+    const raw = String(req.query.q || '').trim();
+    if (raw.length < 3) return res.json({ results: [] });
+
+    const pool = getPool();
+    const activeEvent = await getActiveEvent(pool);
+    const digits = raw.replace(/\D/g, '');
+    const textPattern = `%${raw.toLowerCase()}%`;
+    const phonePattern = digits.length >= 3 ? `%${digits}%` : null;
+
+    const matchRes = await pool.query(
+      `SELECT id FROM contacts
+       WHERE LOWER(name) LIKE $1
+          OR ($2::text IS NOT NULL AND phone LIKE $2)
+       ORDER BY is_archived ASC, id ASC
+       LIMIT 10`,
+      [textPattern, phonePattern]
+    );
+
+    const results = await hydrateContacts(
+      pool,
+      matchRes.rows.map((r) => r.id),
+      activeEvent.id
+    );
+    res.json({ results });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Quick edit contact name / gender (accessible from Caller card or Admin)
+app.patch('/api/contacts/:id', async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid contact ID.' });
+
+    const pool = getPool();
+    const cur = await pool.query('SELECT id, name, gender, segment FROM contacts WHERE id = $1', [id]);
+    if (!cur.rows.length) return res.status(404).json({ error: 'Contact not found.' });
+
+    const existing = cur.rows[0];
+    const nextName =
+      req.body?.name !== undefined && String(req.body.name).trim()
+        ? String(req.body.name).trim()
+        : existing.name;
+    const nextGender =
+      req.body?.gender !== undefined ? normalizeGender(req.body.gender) : existing.gender;
+    const nextSegment =
+      req.body?.segment !== undefined && String(req.body.segment).trim()
+        ? normalizeSegment(req.body.segment)
+        : existing.segment;
+
+    const updated = await pool.query(
+      `UPDATE contacts
+       SET name = $1, gender = $2, segment = $3, updated_at = NOW()
+       WHERE id = $4
+       RETURNING id, name, phone, gender, segment`,
+      [nextName, nextGender, nextSegment, id]
+    );
+    res.json({ ok: true, contact: updated.rows[0] });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Caller queue (Pending Today + Done Today + Callbacks + Team Today)
 app.get('/api/caller/:callerId/queue', async (req, res) => {
   try {
     const callerId = Number(req.params.callerId);
@@ -142,6 +209,15 @@ app.get('/api/caller/:callerId/queue', async (req, res) => {
       [callerId, todayIST]
     );
 
+    const doneTodayRes = await pool.query(
+      `SELECT DISTINCT ON (l.contact_id) l.contact_id, l.created_at
+       FROM call_logs l
+       WHERE l.caller_id = $1
+         AND (l.created_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date
+       ORDER BY l.contact_id, l.created_at DESC`,
+      [callerId, todayIST]
+    );
+
     const callbackRes = await pool.query(
       `SELECT DISTINCT ON (l.contact_id) l.id AS log_id, l.contact_id, l.callback_time, l.note, l.created_at
        FROM call_logs l
@@ -155,20 +231,55 @@ app.get('/api/caller/:callerId/queue', async (req, res) => {
       [callerId, activeEvent.id]
     );
 
-    const doneTodayRes = await pool.query(
-      `SELECT COUNT(*)::int AS cnt
-       FROM call_logs
-       WHERE caller_id = $1
-         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date`,
-      [callerId, todayIST]
+    // Team Today: pending assigned today + calls logged today across all callers
+    const teamRes = await pool.query(
+      `SELECT * FROM (
+         SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
+                ca.id AS caller_id, ca.name AS caller_name,
+                'Pending' AS status,
+                NULL::text AS outcome,
+                FALSE AS is_interested,
+                FALSE AS remove_from_group,
+                ''::text AS note,
+                c.updated_at AS sort_time
+         FROM contacts c
+         JOIN callers ca ON ca.id = c.assigned_caller_id
+         WHERE c.assigned_date = $1 AND c.is_archived = FALSE
+
+         UNION ALL
+
+         SELECT DISTINCT ON (l.contact_id, l.caller_id)
+                c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
+                ca.id AS caller_id, ca.name AS caller_name,
+                'Done' AS status,
+                l.outcome,
+                l.is_interested,
+                l.remove_from_group,
+                l.note,
+                l.created_at AS sort_time
+         FROM call_logs l
+         JOIN contacts c ON c.id = l.contact_id
+         JOIN callers ca ON ca.id = l.caller_id
+         WHERE (l.created_at AT TIME ZONE 'Asia/Kolkata')::date = $1::date
+         ORDER BY l.contact_id, l.caller_id, l.created_at DESC
+       ) t
+       ORDER BY (t.status = 'Pending') DESC, t.sort_time DESC`,
+      [todayIST]
     );
 
     const assignedIds = assignedRes.rows.map((r) => r.id);
+    const doneIds = doneTodayRes.rows
+      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+      .map((r) => r.contact_id);
     const callbackIds = callbackRes.rows.map((r) => r.contact_id);
     const callbackMeta = new Map(callbackRes.rows.map((r) => [r.contact_id, r]));
 
-    const todayCalls = await hydrateContacts(pool, assignedIds, activeEvent.id);
-    const callbacksRaw = await hydrateContacts(pool, callbackIds, activeEvent.id);
+    const [todayCalls, doneToday, callbacksRaw] = await Promise.all([
+      hydrateContacts(pool, assignedIds, activeEvent.id),
+      hydrateContacts(pool, doneIds, activeEvent.id),
+      hydrateContacts(pool, callbackIds, activeEvent.id),
+    ]);
+
     const callbacks = callbacksRaw.map((c) => ({
       ...c,
       pendingCallback: callbackMeta.get(c.id),
@@ -177,9 +288,11 @@ app.get('/api/caller/:callerId/queue', async (req, res) => {
     res.json({
       activeEvent,
       todayIST,
-      completedTodayCount: doneTodayRes.rows[0]?.cnt || 0,
+      completedTodayCount: doneToday.length,
       todayCalls,
+      doneToday,
       callbacks,
+      teamToday: teamRes.rows,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -290,7 +403,7 @@ app.post('/api/caller/:callerId/pull', async (req, res) => {
   }
 });
 
-// Log call outcome
+// Log call outcome (Interested & Remove from group are mutually exclusive; Remove from group does NOT auto-archive)
 app.post('/api/caller/:callerId/log', async (req, res) => {
   const callerId = Number(req.params.callerId);
   const { contactId, outcome, isInterested, removeFromGroup, callbackTime, note } = req.body || {};
@@ -302,13 +415,15 @@ app.post('/api/caller/:callerId/log', async (req, res) => {
     return res.status(400).json({ error: 'Please select a valid call outcome.' });
   }
 
+  const removeFlag = Boolean(removeFromGroup);
+  const interestedFlag = removeFlag ? false : Boolean(isInterested);
+
   const pool = getPool();
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const activeEvent = await getActiveEvent(client);
 
-    // Mark any prior pending callbacks for this contact in this event as done
     await client.query(
       `UPDATE call_logs
        SET callback_done = TRUE
@@ -316,8 +431,10 @@ app.post('/api/caller/:callerId/log', async (req, res) => {
       [Number(contactId), activeEvent.id]
     );
 
-    const cleanCallback = callbackTime && String(callbackTime).trim() ? String(callbackTime).trim() : null;
-    const shouldArchive = Boolean(removeFromGroup);
+    const cleanCallback =
+      !removeFlag && callbackTime && String(callbackTime).trim()
+        ? String(callbackTime).trim()
+        : null;
 
     await client.query(
       `INSERT INTO call_logs
@@ -328,10 +445,10 @@ app.post('/api/caller/:callerId/log', async (req, res) => {
         Number(contactId),
         callerId,
         outcome,
-        Boolean(isInterested),
-        shouldArchive,
-        shouldArchive ? null : cleanCallback,
-        shouldArchive || !cleanCallback,
+        interestedFlag,
+        removeFlag,
+        cleanCallback,
+        !cleanCallback,
         String(note || '').trim(),
       ]
     );
@@ -341,10 +458,9 @@ app.post('/api/caller/:callerId/log', async (req, res) => {
        SET last_caller_id = $1,
            assigned_caller_id = NULL,
            assigned_date = NULL,
-           is_archived = CASE WHEN $2::boolean = TRUE THEN TRUE ELSE is_archived END,
            updated_at = NOW()
-       WHERE id = $3`,
-      [callerId, shouldArchive, Number(contactId)]
+       WHERE id = $2`,
+      [callerId, Number(contactId)]
     );
 
     await client.query('UPDATE callers SET last_active_at = NOW() WHERE id = $1', [callerId]);
@@ -436,7 +552,6 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
 
     const allContacts = contactsRes.rows;
 
-    // Summary stats for selected event (non-archived contacts)
     const stats = {
       totalActive: 0,
       notCalled: 0,
@@ -461,7 +576,6 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       if (c.event_interested) stats.interestedTag++;
     }
 
-    // Apply filters
     const {
       outcome = 'ALL',
       segment = 'ALL',
@@ -656,7 +770,6 @@ app.post('/api/admin/events/start', requireAdmin, async (req, res) => {
       'INSERT INTO events (name, is_active) VALUES ($1, TRUE) RETURNING *',
       [name]
     );
-    // Clear today's pending assignments cleanly so new event starts fresh
     await client.query('UPDATE contacts SET assigned_caller_id = NULL, assigned_date = NULL');
     await client.query('COMMIT');
     res.json({ ok: true, event: created.rows[0] });
@@ -760,7 +873,6 @@ app.post('/api/admin/import/commit', requireAdmin, async (req, res) => {
   }
 });
 
-// 1-Click formatted .xlsx download (phone numbers strictly stored as text)
 app.get('/api/admin/export', requireAdmin, async (req, res) => {
   try {
     const pool = getPool();

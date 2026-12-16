@@ -2,9 +2,11 @@ const STORAGE_KEY = 'outreach_caller_id';
 
 let callers = [];
 let activeCallerId = null;
-let queueData = { todayCalls: [], callbacks: [], completedTodayCount: 0 };
-let activeTab = 'today';
+let queueData = { todayCalls: [], doneToday: [], callbacks: [], teamToday: [], completedTodayCount: 0 };
+let lookupResults = [];
+let activeTab = 'pending';
 let loggingContact = null;
+let editingContact = null;
 let selectedOutcome = '';
 
 const $ = (id) => document.getElementById(id);
@@ -27,8 +29,7 @@ function escapeHtml(str) {
 
 function formatIST(iso) {
   if (!iso) return '';
-  const d = new Date(iso);
-  return d.toLocaleString('en-IN', {
+  return new Date(iso).toLocaleString('en-IN', {
     timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: 'short',
@@ -45,6 +46,16 @@ async function api(url, opts = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || 'Request failed');
   return data;
+}
+
+function findContactById(id) {
+  const pool = [
+    ...queueData.todayCalls,
+    ...queueData.doneToday,
+    ...queueData.callbacks,
+    ...lookupResults,
+  ];
+  return pool.find((x) => x.id === Number(id)) || null;
 }
 
 async function init() {
@@ -88,18 +99,27 @@ async function loadQueue() {
   try {
     queueData = await api(`/api/caller/${activeCallerId}/queue`);
     $('eventBadge').textContent = queueData.activeEvent?.name || 'Active Event';
-    $('todayCount').textContent = queueData.todayCalls.length;
+    $('pendingCount').textContent = queueData.todayCalls.length;
+    $('doneCount').textContent = queueData.doneToday.length;
     $('cbCount').textContent = queueData.callbacks.length;
-    $('doneTodayCount').textContent = queueData.completedTodayCount;
+    $('teamCount').textContent = queueData.teamToday.length;
 
     if (queueData.callbacks.length > 0) {
       $('tabCallbacks').classList.remove('hidden');
     } else {
       $('tabCallbacks').classList.add('hidden');
-      activeTab = 'today';
+      if (activeTab === 'callbacks') activeTab = 'pending';
     }
 
-    $('returnFooter').classList.toggle('hidden', queueData.todayCalls.length === 0);
+    // Populate Team caller filter
+    const teamCallers = [...new Set(queueData.teamToday.map((t) => t.caller_name))].sort();
+    const prevFilter = $('teamCallerFilter').value || 'ALL';
+    $('teamCallerFilter').innerHTML =
+      `<option value="ALL">All Callers (${queueData.teamToday.length})</option>` +
+      teamCallers.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
+    $('teamCallerFilter').value = teamCallers.includes(prevFilter) ? prevFilter : 'ALL';
+
+    $('returnFooter').classList.toggle('hidden', activeTab !== 'pending' || queueData.todayCalls.length === 0);
     renderTabs();
     renderCards();
   } catch (err) {
@@ -108,8 +128,13 @@ async function loadQueue() {
 }
 
 function renderTabs() {
-  $('tabToday').classList.toggle('active', activeTab === 'today');
+  $('tabPending').classList.toggle('active', activeTab === 'pending');
+  $('tabDone').classList.toggle('active', activeTab === 'done');
   $('tabCallbacks').classList.toggle('active', activeTab === 'callbacks');
+  $('tabTeam').classList.toggle('active', activeTab === 'team');
+  $('pullBtn').classList.toggle('hidden', activeTab !== 'pending');
+  $('teamFilterWrap').classList.toggle('hidden', activeTab !== 'team');
+  $('returnFooter').classList.toggle('hidden', activeTab !== 'pending' || queueData.todayCalls.length === 0);
 }
 
 function formatCounts(counts) {
@@ -118,85 +143,137 @@ function formatCounts(counts) {
   return entries.map(([k, v]) => `${v}× ${k}`).join(' • ');
 }
 
-function renderCards() {
-  const list = activeTab === 'callbacks' ? queueData.callbacks : queueData.todayCalls;
-  const wrap = $('cardsList');
+function renderContactCard(c, { isDoneCard = false, isLookup = false } = {}) {
+  const countsStr = formatCounts(c.historyCounts);
+  const last = c.lastCall;
+  const lastLine = last
+    ? `<strong>${isDoneCard ? 'Your Log' : `Last (${escapeHtml(last.event_name || 'Prev')})`}:</strong> ${escapeHtml(last.outcome)}${last.is_interested ? ' • Interested' : ''}${last.remove_from_group ? ' • Remove from group' : ''}`
+    : c.imported_history
+      ? `<strong>Previous History:</strong>`
+      : `<span class="muted">No previous calls yet</span>`;
+  const rawNote = last ? last.note : c.imported_history;
+  const hasHistory = (c.fullHistory && c.fullHistory.length > 0) || Boolean(c.imported_history);
+  const cbBadge = c.pendingCallback
+    ? `<span class="badge badge-red">Call back${c.pendingCallback.callback_time ? ` at ${escapeHtml(c.pendingCallback.callback_time)}` : ' today'}</span>`
+    : '';
+  const doneBorder = isDoneCard ? 'style="border-left:4px solid #15803d;"' : '';
 
-  if (!list.length) {
-    wrap.innerHTML = `
-      <div class="card center-box">
-        <div style="font-weight:700; margin-bottom:4px;">
-          ${activeTab === 'callbacks' ? 'No pending callbacks' : 'No pending calls right now'}
+  return `
+    <div class="card" ${doneBorder}>
+      <div class="contact-header">
+        <div>
+          <div class="contact-name">
+            ${escapeHtml(c.name)}
+            <button class="link-btn" style="font-size:12px; margin-left:6px; font-weight:500;" onclick="openEditModal(${c.id})">Edit</button>
+          </div>
+          <div class="contact-phone">+91 ${escapeHtml(c.phone)}</div>
         </div>
-        <div class="muted">Tap <strong>+ Take 5 Contacts</strong> above when you are ready to call.</div>
+        <div>
+          ${isDoneCard ? '<span class="badge badge-green">✓ Done</span>' : ''}
+          ${c.is_priority ? '<span class="badge badge-priority">★ Priority</span>' : ''}
+          ${isLookup && c.last_caller_name ? `<span class="badge badge-blue">Last: ${escapeHtml(c.last_caller_name)}</span>` : ''}
+        </div>
       </div>
-    `;
-    return;
+      <div class="badges-row">
+        <span class="badge">${escapeHtml(c.segment)}</span>
+        <span class="badge">${escapeHtml(c.gender)}</span>
+        ${cbBadge}
+      </div>
+      <div class="history-box">
+        <div>${lastLine}</div>
+        ${
+          rawNote
+            ? `<div class="note-preview" id="note_${c.id}_${isLookup ? 'l' : 'q'}">${escapeHtml(rawNote)}</div>
+               ${rawNote.length > 90 ? `<button class="link-btn" style="font-size:12px;" onclick="toggleNote('${c.id}_${isLookup ? 'l' : 'q'}', this)">Read more</button>` : ''}`
+            : ''
+        }
+        <div class="history-footer">
+          <span>${escapeHtml(countsStr)}</span>
+          ${hasHistory ? `<button class="link-btn" style="font-size:12px;" onclick="openHistory(${c.id})">View all</button>` : ''}
+        </div>
+      </div>
+      <div class="actions-row">
+        <a class="btn btn-green" href="tel:+91${encodeURIComponent(c.phone)}">Call</a>
+        <a class="btn" href="https://wa.me/91${encodeURIComponent(c.phone)}" target="_blank" rel="noopener">WhatsApp</a>
+        <button class="btn btn-primary" onclick="openLogModal(${c.id})">${isDoneCard ? 'Update Log' : 'Log Call'}</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderTeamCards() {
+  const selectedCaller = $('teamCallerFilter').value || 'ALL';
+  const rows = (queueData.teamToday || []).filter(
+    (t) => selectedCaller === 'ALL' || t.caller_name === selectedCaller
+  );
+  if (!rows.length) {
+    return '<div class="card center-box muted">No team calls recorded today yet.</div>';
   }
-
-  wrap.innerHTML = list
-    .map((c) => {
-      const countsStr = formatCounts(c.historyCounts);
-      const last = c.lastCall;
-      const lastLine = last
-        ? `<strong>Last (${escapeHtml(last.event_name || 'Prev')}):</strong> ${escapeHtml(last.outcome)}${last.is_interested ? ' • Interested' : ''}`
-        : c.imported_history
-          ? `<strong>Previous History:</strong>`
-          : `<span class="muted">No previous calls yet</span>`;
-      const rawNote = last ? last.note : c.imported_history;
-      const hasHistory = (c.fullHistory && c.fullHistory.length > 0) || Boolean(c.imported_history);
-      const cbBadge = c.pendingCallback
-        ? `<span class="badge badge-red">Call back${c.pendingCallback.callback_time ? ` at ${escapeHtml(c.pendingCallback.callback_time)}` : ' today'}</span>`
-        : '';
-
+  return rows
+    .map((t) => {
+      const isDone = t.status === 'Done';
       return `
-        <div class="card">
+        <div class="card" style="${isDone ? 'border-left:4px solid #15803d;' : ''}">
           <div class="contact-header">
             <div>
-              <div class="contact-name">${escapeHtml(c.name)}</div>
-              <div class="contact-phone">+91 ${escapeHtml(c.phone)}</div>
+              <div class="contact-name">${escapeHtml(t.name)}</div>
+              <div class="contact-phone">+91 ${escapeHtml(t.phone)}</div>
             </div>
-            ${c.is_priority ? '<span class="badge badge-priority">★ Priority</span>' : ''}
+            <span class="badge ${isDone ? 'badge-green' : 'badge-priority'}">${isDone ? '✓ Done' : '⏳ Pending'}</span>
           </div>
           <div class="badges-row">
-            <span class="badge">${escapeHtml(c.segment)}</span>
-            <span class="badge">${escapeHtml(c.gender)}</span>
-            ${cbBadge}
+            <span class="badge badge-blue">${escapeHtml(t.caller_name)}</span>
+            <span class="badge">${escapeHtml(t.segment)}</span>
+            ${t.outcome ? `<span class="badge">${escapeHtml(t.outcome)}</span>` : ''}
+            ${t.is_interested ? '<span class="badge badge-green">Interested</span>' : ''}
+            ${t.remove_from_group ? '<span class="badge badge-red">Remove from group</span>' : ''}
           </div>
-          <div class="history-box">
-            <div>${lastLine}</div>
-            ${
-              rawNote
-                ? `<div class="note-preview" id="note_${c.id}">${escapeHtml(rawNote)}</div>
-                   ${rawNote.length > 90 ? `<button class="link-btn" style="font-size:12px;" onclick="toggleNote(${c.id}, this)">Read more</button>` : ''}`
-                : ''
-            }
-            <div class="history-footer">
-              <span>${escapeHtml(countsStr)}</span>
-              ${hasHistory ? `<button class="link-btn" style="font-size:12px;" onclick="openHistory(${c.id})">View all</button>` : ''}
-            </div>
-          </div>
-          <div class="actions-row">
-            <a class="btn btn-green" href="tel:+91${encodeURIComponent(c.phone)}">Call</a>
-            <a class="btn" href="https://wa.me/91${encodeURIComponent(c.phone)}" target="_blank" rel="noopener">WhatsApp</a>
-            <button class="btn btn-primary" onclick="openLogModal(${c.id})">Log Call</button>
-          </div>
+          ${t.note ? `<div class="history-box" style="margin-bottom:0;">${escapeHtml(t.note)}</div>` : ''}
         </div>
       `;
     })
     .join('');
 }
 
-window.toggleNote = function (id, btn) {
-  const el = document.getElementById(`note_${id}`);
+function renderCards() {
+  const wrap = $('cardsList');
+  if (activeTab === 'team') {
+    wrap.innerHTML = renderTeamCards();
+    return;
+  }
+
+  const list =
+    activeTab === 'done'
+      ? queueData.doneToday
+      : activeTab === 'callbacks'
+        ? queueData.callbacks
+        : queueData.todayCalls;
+
+  if (!list.length) {
+    const emptyMsg =
+      activeTab === 'done'
+        ? 'No calls logged by you today yet.'
+        : activeTab === 'callbacks'
+          ? 'No pending callbacks.'
+          : 'Tap <strong>+ Take 5 Contacts</strong> above when you are ready to call.';
+    wrap.innerHTML = `<div class="card center-box muted">${emptyMsg}</div>`;
+    return;
+  }
+
+  wrap.innerHTML = list
+    .map((c) => renderContactCard(c, { isDoneCard: activeTab === 'done' }))
+    .join('');
+}
+
+window.toggleNote = function (key, btn) {
+  const el = document.getElementById(`note_${key}`);
   if (!el) return;
   const expanded = el.classList.toggle('expanded');
   btn.textContent = expanded ? 'Show less' : 'Read more';
 };
 
 window.openHistory = function (contactId) {
-  const all = [...queueData.todayCalls, ...queueData.callbacks];
-  const c = all.find((x) => x.id === contactId);
+  const c = findContactById(contactId);
   if (!c) return;
   $('historyModalTitle').textContent = `${c.name} — History`;
   const parts = [];
@@ -207,7 +284,7 @@ window.openHistory = function (contactId) {
           <strong>${escapeHtml(h.outcome)}</strong>
           <span class="muted">${escapeHtml(formatIST(h.created_at))}</span>
         </div>
-        <div class="muted" style="font-size:12px;">${escapeHtml(h.event_name || '')} • ${escapeHtml(h.caller_name || '')}${h.is_interested ? ' • Interested' : ''}</div>
+        <div class="muted" style="font-size:12px;">${escapeHtml(h.event_name || '')} • ${escapeHtml(h.caller_name || '')}${h.is_interested ? ' • Interested' : ''}${h.remove_from_group ? ' • Remove from group' : ''}</div>
         ${h.note ? `<div style="margin-top:4px; font-size:13px;">${escapeHtml(h.note)}</div>` : ''}
       </div>
     `);
@@ -224,9 +301,17 @@ window.openHistory = function (contactId) {
   $('historyModalBackdrop').classList.remove('hidden');
 };
 
+window.openEditModal = function (contactId) {
+  const c = findContactById(contactId);
+  if (!c) return;
+  editingContact = c;
+  $('editContactNameInput').value = c.name;
+  $('editContactGenderInput').value = c.gender || 'Unknown';
+  $('editModalBackdrop').classList.remove('hidden');
+};
+
 window.openLogModal = function (contactId) {
-  const all = [...queueData.todayCalls, ...queueData.callbacks];
-  const c = all.find((x) => x.id === contactId);
+  const c = findContactById(contactId);
   if (!c) return;
   loggingContact = c;
   selectedOutcome = '';
@@ -242,7 +327,53 @@ window.openLogModal = function (contactId) {
   $('logModalBackdrop').classList.remove('hidden');
 };
 
-// Event Listeners
+// Mutual exclusivity: Interested vs Remove from group
+$('chkInterested').addEventListener('change', (e) => {
+  if (e.target.checked) $('chkRemoveGroup').checked = false;
+});
+$('chkRemoveGroup').addEventListener('change', (e) => {
+  if (e.target.checked) {
+    $('chkInterested').checked = false;
+    $('chkCallback').checked = false;
+    $('callbackTimeWrap').classList.add('hidden');
+  }
+});
+
+// Instant phone / name lookup
+let lookupTimer = null;
+$('quickLookupInput').addEventListener('input', (e) => {
+  const q = e.target.value.trim();
+  $('clearLookupBtn').classList.toggle('hidden', !q);
+  clearTimeout(lookupTimer);
+  if (q.length < 3) {
+    lookupResults = [];
+    $('lookupResultsBox').classList.add('hidden');
+    $('lookupResultsBox').innerHTML = '';
+    return;
+  }
+  lookupTimer = setTimeout(async () => {
+    try {
+      const data = await api(`/api/lookup?q=${encodeURIComponent(q)}`);
+      lookupResults = data.results || [];
+      $('lookupResultsBox').classList.remove('hidden');
+      $('lookupResultsBox').innerHTML = lookupResults.length
+        ? `<div class="muted" style="margin-bottom:6px; font-weight:600;">Lookup Matches (${lookupResults.length})</div>` +
+          lookupResults.map((c) => renderContactCard(c, { isLookup: true })).join('')
+        : '<div class="card muted">No contact found matching that number or name.</div>';
+    } catch (err) {
+      showToast(err.message);
+    }
+  }, 250);
+});
+
+$('clearLookupBtn').addEventListener('click', () => {
+  $('quickLookupInput').value = '';
+  $('clearLookupBtn').classList.add('hidden');
+  lookupResults = [];
+  $('lookupResultsBox').classList.add('hidden');
+  $('lookupResultsBox').innerHTML = '';
+});
+
 $('confirmCallerBtn').addEventListener('click', () => {
   const val = $('callerSelect').value;
   if (!val) return showToast('Please select a caller first.');
@@ -254,17 +385,11 @@ $('switchCallerBtn').addEventListener('click', () => {
   $('pickerSection').classList.remove('hidden');
 });
 
-$('tabToday').addEventListener('click', () => {
-  activeTab = 'today';
-  renderTabs();
-  renderCards();
-});
-
-$('tabCallbacks').addEventListener('click', () => {
-  activeTab = 'callbacks';
-  renderTabs();
-  renderCards();
-});
+$('tabPending').addEventListener('click', () => { activeTab = 'pending'; renderTabs(); renderCards(); });
+$('tabDone').addEventListener('click', () => { activeTab = 'done'; renderTabs(); renderCards(); });
+$('tabCallbacks').addEventListener('click', () => { activeTab = 'callbacks'; renderTabs(); renderCards(); });
+$('tabTeam').addEventListener('click', () => { activeTab = 'team'; renderTabs(); renderCards(); });
+$('teamCallerFilter').addEventListener('change', renderCards);
 
 $('pullBtn').addEventListener('click', async () => {
   if (!activeCallerId) return;
@@ -281,7 +406,7 @@ $('pullBtn').addEventListener('click', async () => {
     } else {
       showToast(`Added ${res.pulledCount} contact${res.pulledCount > 1 ? 's' : ''}.`);
     }
-    activeTab = 'today';
+    activeTab = 'pending';
     await loadQueue();
   } catch (err) {
     showToast(err.message);
@@ -311,11 +436,34 @@ document.querySelectorAll('.outcome-btn').forEach((btn) => {
 });
 
 $('chkCallback').addEventListener('change', (e) => {
+  if (e.target.checked) $('chkRemoveGroup').checked = false;
   $('callbackTimeWrap').classList.toggle('hidden', !e.target.checked);
 });
 
 $('closeLogModal').addEventListener('click', () => $('logModalBackdrop').classList.add('hidden'));
+$('closeEditModal').addEventListener('click', () => $('editModalBackdrop').classList.add('hidden'));
 $('closeHistoryModal').addEventListener('click', () => $('historyModalBackdrop').classList.add('hidden'));
+
+$('saveEditContactBtn').addEventListener('click', async () => {
+  if (!editingContact) return;
+  const name = $('editContactNameInput').value.trim();
+  const gender = $('editContactGenderInput').value;
+  if (!name) return showToast('Name cannot be empty.');
+  try {
+    await api(`/api/contacts/${editingContact.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name, gender }),
+    });
+    $('editModalBackdrop').classList.add('hidden');
+    showToast('Contact updated.');
+    await loadQueue();
+    if ($('quickLookupInput').value.trim().length >= 3) {
+      $('quickLookupInput').dispatchEvent(new Event('input'));
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+});
 
 $('saveLogBtn').addEventListener('click', async () => {
   if (!loggingContact) return;
@@ -339,6 +487,9 @@ $('saveLogBtn').addEventListener('click', async () => {
     $('logModalBackdrop').classList.add('hidden');
     showToast('Call logged.');
     await loadQueue();
+    if ($('quickLookupInput').value.trim().length >= 3) {
+      $('quickLookupInput').dispatchEvent(new Event('input'));
+    }
   } catch (err) {
     showToast(err.message);
   } finally {

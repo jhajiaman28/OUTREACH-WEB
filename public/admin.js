@@ -73,7 +73,6 @@ async function loadDashboard() {
     dashboard = await adminApi(`/api/admin/dashboard?${params.toString()}`);
     $('adminEventBadge').textContent = dashboard.activeEvent?.name || 'Active';
 
-    // Populate events selector
     const evSel = $('filterEvent');
     const prevEv = evSel.value || String(dashboard.selectedEventId);
     evSel.innerHTML = dashboard.events
@@ -81,7 +80,6 @@ async function loadDashboard() {
       .join('');
     evSel.value = prevEv;
 
-    // Populate segment selector
     const segSel = $('filterSegment');
     const prevSeg = segSel.value || 'ALL';
     segSel.innerHTML =
@@ -89,7 +87,6 @@ async function loadDashboard() {
       dashboard.segments.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
     segSel.value = prevSeg;
 
-    // Bulk assign caller dropdown
     $('bulkCallerSelect').innerHTML =
       '<option value="">Assign to caller...</option>' +
       dashboard.callers
@@ -148,7 +145,8 @@ function renderContacts() {
         <tr>
           <td><input type="checkbox" class="row-chk" value="${c.id}" /></td>
           <td>
-            <strong>${escapeHtml(c.name)}</strong><br />
+            <strong>${escapeHtml(c.name)}</strong>
+            <button class="link-btn" style="font-size:11px; margin-left:6px;" onclick="editAdminContact(${c.id})">Edit</button><br />
             <span class="contact-phone">${escapeHtml(c.phone)}</span>
             <div style="margin-top:4px; display:flex; gap:4px; flex-wrap:wrap;">${tags.join('')}</div>
           </td>
@@ -164,6 +162,32 @@ function renderContacts() {
     })
     .join('');
 }
+
+window.editAdminContact = async function (id) {
+  const c = (dashboard?.contacts || []).find((x) => x.id === id);
+  if (!c) return;
+  const nextName = prompt('Edit Contact Name:', c.name);
+  if (nextName === null || !nextName.trim()) return;
+  const nextGender = prompt('Edit Gender (Male / Female / Unknown):', c.gender || 'Unknown');
+  if (nextGender === null) return;
+  const nextSegment = prompt('Edit Segment (e.g. GSVM, General):', c.segment || 'General');
+  if (nextSegment === null) return;
+  try {
+    await fetch(`/api/contacts/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: nextName.trim(),
+        gender: nextGender.trim(),
+        segment: nextSegment.trim(),
+      }),
+    });
+    showToast('Contact updated.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
 
 function renderCallers() {
   const btn = $('urgentToggleBtn');
@@ -272,6 +296,7 @@ $('lockBtn').addEventListener('click', () => {
 
 $('applyFiltersBtn').addEventListener('click', loadDashboard);
 $('filterEvent').addEventListener('change', loadDashboard);
+$('filterSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadDashboard(); });
 $('selectAllChk').addEventListener('change', (e) => {
   document.querySelectorAll('.row-chk').forEach((c) => { c.checked = e.target.checked; });
 });

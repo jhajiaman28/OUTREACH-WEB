@@ -170,7 +170,16 @@ function renderContacts() {
             ${c.assigned_caller_name ? `<span class="badge badge-blue">Today: ${escapeHtml(c.assigned_caller_name)}</span><br/>` : ''}
             ${c.last_caller_name ? `Last: ${escapeHtml(c.last_caller_name)}` : '<span class="muted">—</span>'}
           </td>
-          <td style="max-width:220px; font-size:12px;"><div class="admin-note-clamp">${escapeHtml(c.event_note || c.imported_history || '')}</div></td>
+          <td style="max-width:220px; font-size:12px;">
+            ${(() => {
+              const fullNote = String(c.event_note || c.imported_history || '').trim();
+              if (!fullNote) return '<span class="muted">—</span>';
+              const needsMore = fullNote.length > 55 || fullNote.includes('\n');
+              return `<div class="admin-note-clamp" id="adminNote_${c.id}">${escapeHtml(fullNote)}</div>${
+                needsMore ? `<button class="link-btn" style="font-size:11px; margin-top:2px;" onclick="toggleAdminNote(${c.id}, this)">Read more</button>` : ''
+              }`;
+            })()}
+          </td>
         </tr>
       `;
     })
@@ -655,3 +664,106 @@ window.renameEvent = async function (id, currentName) {
     showToast(err.message);
   }
 };
+
+
+// --- Admin Note Expand + Response Override / Disregard Modal (v1.3.3) ---
+window.toggleAdminNote = function (id, btn) {
+  const el = document.getElementById(`adminNote_${id}`);
+  if (!el) return;
+  const expanded = el.classList.toggle('expanded');
+  if (btn) btn.textContent = expanded ? 'Show less' : 'Read more';
+};
+
+let activeAdminLogContactId = null;
+
+window.openAdminLogModal = function (id) {
+  const c = (dashboard?.contacts || []).find((x) => x.id === id);
+  if (!c) return;
+  activeAdminLogContactId = id;
+  $('adminLogTitle').textContent = `Manage Response: ${c.name}`;
+  $('adminLogSub').textContent = `${c.phone} • Current: ${c.event_outcome || 'Not Called'}`;
+
+  const histParts = [];
+  if (c.event_note) histParts.push(`Latest Note: ${c.event_note}`);
+  if (c.imported_history && c.imported_history !== c.event_note) histParts.push(`History: ${c.imported_history}`);
+  if (histParts.length) {
+    $('adminLogHistoryBox').textContent = histParts.join('\n');
+    $('adminLogHistoryBox').classList.remove('hidden');
+  } else {
+    $('adminLogHistoryBox').classList.add('hidden');
+  }
+
+  const validOpts = ['Confirmed', 'Maybe', 'Busy/Outstation', 'No Answer'];
+  $('adminLogOutcome').value = validOpts.includes(c.event_outcome) ? c.event_outcome : 'No Answer';
+  $('adminLogInt').checked = Boolean(c.event_interested);
+  $('adminLogNotInt').checked = Boolean(c.event_not_interested || c.event_outcome === 'Not Interested');
+  $('adminLogRemove').checked = Boolean(c.event_remove_group);
+  $('adminLogNote').value = c.event_note || '';
+  $('disregardAdminLogBtn').disabled = !c.event_outcome;
+  $('adminLogModalBackdrop').classList.remove('hidden');
+};
+
+$('closeAdminLogModal').addEventListener('click', () => {
+  $('adminLogModalBackdrop').classList.add('hidden');
+  activeAdminLogContactId = null;
+});
+
+$('adminLogInt').addEventListener('change', (e) => {
+  if (e.target.checked) {
+    $('adminLogNotInt').checked = false;
+    $('adminLogRemove').checked = false;
+  }
+});
+
+$('adminLogNotInt').addEventListener('change', (e) => {
+  if (e.target.checked) $('adminLogInt').checked = false;
+});
+
+$('adminLogRemove').addEventListener('change', (e) => {
+  if (e.target.checked) {
+    $('adminLogNotInt').checked = true;
+    $('adminLogInt').checked = false;
+  }
+});
+
+$('saveAdminLogBtn').addEventListener('click', async () => {
+  if (!activeAdminLogContactId) return;
+  const eventId = $('filterEvent').value || dashboard?.selectedEvent?.id || '';
+  try {
+    await adminApi(`/api/admin/contacts/${activeAdminLogContactId}/override-log`, {
+      method: 'POST',
+      body: JSON.stringify({
+        eventId: eventId ? Number(eventId) : undefined,
+        outcome: $('adminLogOutcome').value,
+        isInterested: $('adminLogInt').checked,
+        notInterested: $('adminLogNotInt').checked,
+        removeFromGroup: $('adminLogRemove').checked,
+        note: $('adminLogNote').value,
+      }),
+    });
+    $('adminLogModalBackdrop').classList.add('hidden');
+    activeAdminLogContactId = null;
+    showToast('Response updated by Admin.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('disregardAdminLogBtn').addEventListener('click', async () => {
+  if (!activeAdminLogContactId) return;
+  if (!confirm('Disregard (delete) the latest response for this contact in the selected event?')) return;
+  const eventId = $('filterEvent').value || dashboard?.selectedEvent?.id || '';
+  const qs = eventId ? `?eventId=${encodeURIComponent(eventId)}` : '';
+  try {
+    await adminApi(`/api/admin/contacts/${activeAdminLogContactId}/latest-log${qs}`, {
+      method: 'DELETE',
+    });
+    $('adminLogModalBackdrop').classList.add('hidden');
+    activeAdminLogContactId = null;
+    showToast('Latest response disregarded.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});

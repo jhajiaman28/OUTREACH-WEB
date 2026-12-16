@@ -1404,6 +1404,21 @@ function sanitizeDateParam(val, fallback) {
   return s < APP_LAUNCH_DATE ? APP_LAUNCH_DATE : s;
 }
 
+const OUTCOME_SORT_RANK = {
+  Confirmed: 1,
+  Maybe: 2,
+  'Busy/Outstation': 3,
+  'No Answer': 4,
+  'Pending (Not Called)': 5,
+  'Not Called': 5,
+  'Not Interested': 6,
+};
+
+function getContactSortRank(row) {
+  if (row.not_interested || row.remove_from_group || row.outcome === 'Not Interested') return 6;
+  return OUTCOME_SORT_RANK[row.outcome || 'Not Called'] || 5;
+}
+
 async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
   const todayIST = getTodayIST();
   const safeMode = ['today', 'range', 'pre_app', 'all'].includes(mode) ? mode : 'today';
@@ -1417,11 +1432,11 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
   if (safeMode === 'today' || safeMode === 'range') {
     const [logsRes, pendingRes] = await Promise.all([
       pool.query(
-        `SELECT e.name AS event_name, l.contact_id, c.name AS contact_name, c.phone, c.gender, c.segment,
+        `SELECT l.contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
                 ca.id AS caller_id, COALESCE(ca.name, 'Admin') AS caller_name,
-                l.outcome, l.is_interested, l.not_interested, l.remove_from_group, l.callback_time, l.callback_done, l.note, l.created_at
+                l.outcome, l.is_interested, l.not_interested, l.remove_from_group,
+                l.callback_time, l.callback_done, l.note, c.imported_history, l.created_at
          FROM call_logs l
-         JOIN events e ON e.id = l.event_id
          JOIN contacts c ON c.id = l.contact_id
          LEFT JOIN callers ca ON ca.id = l.caller_id
          WHERE l.event_id = $1
@@ -1430,7 +1445,7 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
         [eventId, from, to]
       ),
       pool.query(
-        `SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
+        `SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
                 ca.id AS caller_id, ca.name AS caller_name, c.assigned_date, c.imported_history
          FROM contacts c
          JOIN callers ca ON ca.id = c.assigned_caller_id
@@ -1445,7 +1460,6 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
     const logs = logsRes.rows;
     const pending = pendingRes.rows;
 
-    // Deduplicate latest log per (contact_id, caller_name) in this window for accurate unique-contact counts
     const latestByContact = new Map();
     const callerMap = new Map();
     const ensureCaller = (name) => {
@@ -1473,8 +1487,11 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
       const st = ensureCaller(l.caller_name);
       if (!st.calledSet.has(l.contact_id)) {
         st.calledSet.add(l.contact_id);
-        if (st[l.outcome] !== undefined) st[l.outcome] += 1;
-        if (l.not_interested || l.outcome === 'Not Interested') st.notInterested += 1;
+        if (l.not_interested || l.outcome === 'Not Interested') {
+          st.notInterested += 1;
+        } else if (st[l.outcome] !== undefined) {
+          st[l.outcome] += 1;
+        }
         if (l.remove_from_group) st.removeGroup += 1;
         if (l.callback_time && !l.callback_done) st.callbacks += 1;
       }
@@ -1512,11 +1529,62 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
     const totalNetAssigned = uniqueCalled + totalPending;
     const outcomes = { Confirmed: 0, Maybe: 0, 'Busy/Outstation': 0, 'No Answer': 0, notInterested: 0, removeGroup: 0, callbacks: 0 };
     for (const l of latestByContact.values()) {
-      if (outcomes[l.outcome] !== undefined) outcomes[l.outcome] += 1;
-      if (l.not_interested || l.outcome === 'Not Interested') outcomes.notInterested += 1;
+      if (l.not_interested || l.outcome === 'Not Interested') {
+        outcomes.notInterested += 1;
+      } else if (outcomes[l.outcome] !== undefined) {
+        outcomes[l.outcome] += 1;
+      }
       if (l.remove_from_group) outcomes.removeGroup += 1;
       if (l.callback_time && !l.callback_done) outcomes.callbacks += 1;
     }
+
+    // Build unified auto-sorted contacts list (Called + Pending)
+    const unifiedRows = [];
+    for (const l of latestByContact.values()) {
+      const istTime = new Date(new Date(l.created_at).getTime() + 5.5 * 3600 * 1000)
+        .toISOString()
+        .replace('T', ' ')
+        .slice(0, 16);
+      unifiedRows.push({
+        name: l.name,
+        phone: l.phone,
+        gender: l.gender,
+        segment: l.segment,
+        is_priority: l.is_priority,
+        caller: l.caller_name,
+        outcome: (l.not_interested || l.outcome === 'Not Interested') ? 'Not Interested' : l.outcome,
+        is_interested: l.is_interested,
+        not_interested: l.not_interested || l.outcome === 'Not Interested',
+        remove_from_group: l.remove_from_group,
+        note: l.note || '',
+        imported_history: l.imported_history || '',
+        date_str: istTime,
+      });
+    }
+    for (const p of pending) {
+      if (latestByContact.has(p.contact_id)) continue;
+      unifiedRows.push({
+        name: p.name,
+        phone: p.phone,
+        gender: p.gender,
+        segment: p.segment,
+        is_priority: p.is_priority,
+        caller: p.caller_name,
+        outcome: 'Pending (Not Called)',
+        is_interested: false,
+        not_interested: false,
+        remove_from_group: false,
+        note: '',
+        imported_history: p.imported_history || '',
+        date_str: String(p.assigned_date || '').slice(0, 10),
+      });
+    }
+    unifiedRows.sort((a, b) => {
+      const ra = getContactSortRank(a);
+      const rb = getContactSortRank(b);
+      if (ra !== rb) return ra - rb;
+      return (b.is_priority ? 1 : 0) - (a.is_priority ? 1 : 0);
+    });
 
     const label = safeMode === 'today' || from === to ? from : `${from} to ${to}`;
     const pctDone = totalNetAssigned ? ((uniqueCalled / totalNetAssigned) * 100).toFixed(1) : '0.0';
@@ -1547,8 +1615,7 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
       to,
       totals: { netAssigned: totalNetAssigned, called: uniqueCalled, pending: totalPending, pctDone, ...outcomes },
       perCaller,
-      pending,
-      logs,
+      unifiedRows,
       whatsappText: waLines.join('\n'),
     };
   }
@@ -1558,39 +1625,26 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
   const dateFilterSql = isPreApp
     ? `AND (created_at AT TIME ZONE 'Asia/Kolkata')::date < '${APP_LAUNCH_DATE}'::date`
     : '';
-  const logsDateFilterSql = isPreApp
-    ? `AND (l.created_at AT TIME ZONE 'Asia/Kolkata')::date < '${APP_LAUNCH_DATE}'::date`
-    : '';
 
-  const [contactsRes, logsRes] = await Promise.all([
-    pool.query(
-      `SELECT c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
-              lc.name AS last_caller, ll.outcome, ll.is_interested, ll.not_interested, ll.remove_from_group,
-              ll.note, c.imported_history
-       FROM contacts c
-       LEFT JOIN callers lc ON lc.id = c.last_caller_id
-       LEFT JOIN LATERAL (
-         SELECT outcome, is_interested, not_interested, remove_from_group, note
-         FROM call_logs
-         WHERE contact_id = c.id AND event_id = $1 ${dateFilterSql}
-         ORDER BY created_at DESC
-         LIMIT 1
-       ) ll ON TRUE
-       ORDER BY c.is_archived ASC, c.is_priority DESC, c.id ASC`,
-      [eventId]
-    ),
-    pool.query(
-      `SELECT e.name AS event_name, c.name AS contact_name, c.phone, ca.name AS caller_name,
-              l.outcome, l.is_interested, l.not_interested, l.remove_from_group, l.callback_time, l.note, l.created_at
-       FROM call_logs l
-       JOIN events e ON e.id = l.event_id
-       JOIN contacts c ON c.id = l.contact_id
-       LEFT JOIN callers ca ON ca.id = l.caller_id
-       WHERE l.event_id = $1 ${logsDateFilterSql}
-       ORDER BY l.created_at DESC`,
-      [eventId]
-    ),
-  ]);
+  const contactsRes = await pool.query(
+    `SELECT c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
+            COALESCE(ll_ca.name, lc.name, 'Unassigned') AS caller_name,
+            ll.outcome, ll.is_interested, ll.not_interested, ll.remove_from_group,
+            ll.note, ll.created_at, c.imported_history
+     FROM contacts c
+     LEFT JOIN callers lc ON lc.id = c.last_caller_id
+     LEFT JOIN LATERAL (
+       SELECT caller_id, outcome, is_interested, not_interested, remove_from_group, note, created_at
+       FROM call_logs
+       WHERE contact_id = c.id AND event_id = $1 ${dateFilterSql}
+       ORDER BY created_at DESC
+       LIMIT 1
+     ) ll ON TRUE
+     LEFT JOIN callers ll_ca ON ll_ca.id = ll.caller_id
+     WHERE c.is_archived = FALSE
+     ORDER BY c.is_priority DESC, c.id ASC`,
+    [eventId]
+  );
 
   const summaryCounts = {
     Confirmed: 0,
@@ -1603,16 +1657,78 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
   let interestedTotal = 0;
   let notInterestedTotal = 0;
   let removeGroupTotal = 0;
-  let activeTotal = 0;
-  for (const c of contactsRes.rows) {
-    if (c.is_archived) continue;
-    activeTotal += 1;
-    const key = c.outcome || 'Not Called';
-    if (summaryCounts[key] !== undefined) summaryCounts[key] += 1;
+  const activeTotal = contactsRes.rows.length;
+
+  const callerMap = new Map();
+  const ensureCaller = (name) => {
+    if (!callerMap.has(name)) {
+      callerMap.set(name, {
+        caller: name,
+        netAssigned: 0,
+        called: 0,
+        pending: 0,
+        Confirmed: 0,
+        Maybe: 0,
+        'Busy/Outstation': 0,
+        'No Answer': 0,
+        notInterested: 0,
+      });
+    }
+    return callerMap.get(name);
+  };
+
+  const unifiedRows = contactsRes.rows.map((c) => {
+    const isNI = Boolean(c.not_interested || c.outcome === 'Not Interested');
+    const displayOutcome = isNI ? 'Not Interested' : (c.outcome || 'Not Called');
+    if (summaryCounts[displayOutcome] !== undefined) summaryCounts[displayOutcome] += 1;
     if (c.is_interested) interestedTotal += 1;
-    if (c.not_interested || c.outcome === 'Not Interested') notInterestedTotal += 1;
+    if (isNI) notInterestedTotal += 1;
     if (c.remove_from_group) removeGroupTotal += 1;
-  }
+
+    const st = ensureCaller(c.caller_name || 'Unassigned');
+    st.netAssigned += 1;
+    if (c.outcome) {
+      st.called += 1;
+      if (isNI) st.notInterested += 1;
+      else if (st[displayOutcome] !== undefined) st[displayOutcome] += 1;
+    } else {
+      st.pending += 1;
+    }
+
+    const istTime = c.created_at
+      ? new Date(new Date(c.created_at).getTime() + 5.5 * 3600 * 1000).toISOString().replace('T', ' ').slice(0, 16)
+      : '';
+
+    return {
+      name: c.name,
+      phone: c.phone,
+      gender: c.gender,
+      segment: c.segment,
+      is_priority: c.is_priority,
+      caller: c.caller_name || '',
+      outcome: displayOutcome,
+      is_interested: c.is_interested,
+      not_interested: isNI,
+      remove_from_group: c.remove_from_group,
+      note: c.note || '',
+      imported_history: c.imported_history || '',
+      date_str: istTime,
+    };
+  });
+
+  unifiedRows.sort((a, b) => {
+    const ra = getContactSortRank(a);
+    const rb = getContactSortRank(b);
+    if (ra !== rb) return ra - rb;
+    return (b.is_priority ? 1 : 0) - (a.is_priority ? 1 : 0);
+  });
+
+  const perCaller = [...callerMap.values()]
+    .map((st) => ({
+      ...st,
+      pct: st.netAssigned ? Number(((st.called / st.netAssigned) * 100).toFixed(1)) : 0,
+    }))
+    .sort((a, b) => b.netAssigned - a.netAssigned);
 
   const label = isPreApp ? `Pre-App Baseline (Before ${APP_LAUNCH_DATE})` : 'Full Event Master';
   const waLines = [
@@ -1628,13 +1744,13 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
     mode: safeMode,
     eventName,
     label,
-    contacts: contactsRes.rows,
-    logs: logsRes.rows,
     summaryCounts,
     activeTotal,
     interestedTotal,
     notInterestedTotal,
     removeGroupTotal,
+    perCaller,
+    unifiedRows,
     whatsappText: waLines.join('\n'),
   };
 }
@@ -1675,8 +1791,8 @@ app.get('/api/admin/export', requireAdmin, async (req, res) => {
     });
 
     const wb = new ExcelJS.Workbook();
-    const NAVY_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E3A5F' } };
-    const SUB_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE2E8F0' } };
+    const HEADER_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4B5B91' } };
+    const SUB_FILL = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEDEFF8' } };
     const HEADER_FONT = { bold: true, color: { argb: 'FFFFFFFF' }, size: 11 };
     const THIN_BORDER = {
       top: { style: 'thin', color: { argb: 'FFE5E7EB' } },
@@ -1685,261 +1801,207 @@ app.get('/api/admin/export', requireAdmin, async (req, res) => {
       right: { style: 'thin', color: { argb: 'FFE5E7EB' } },
     };
     const OUTCOME_COLORS = {
-      Confirmed: 'FFDCFCE7',
-      Maybe: 'FFFEF3C7',
-      'Busy/Outstation': 'FFDBEAFE',
-      'No Answer': 'FFF3F4F6',
-      'Not Interested': 'FFFEE2E2',
-      'Not Called': 'FFFFFFFF',
+      Confirmed: 'FFE6F4EA',
+      Maybe: 'FFFEF7E0',
+      'Busy/Outstation': 'FFE8F0FE',
+      'No Answer': 'FFFDEBD0',
+      'Not Interested': 'FFFCE8E6',
+      'Pending (Not Called)': 'FFF3E8FD',
+      'Not Called': 'FFF3E8FD',
     };
 
-    const styleHeaderRow = (ws, colCount, rowNum = 1, applyFilter = true) => {
+    const styleHeaderRow = (ws, rowNum, colCount, applyFilter = false) => {
       const hr = ws.getRow(rowNum);
-      hr.height = 26;
+      hr.height = 25;
       for (let i = 1; i <= colCount; i += 1) {
         const cell = hr.getCell(i);
-        cell.fill = NAVY_FILL;
+        cell.fill = HEADER_FILL;
         cell.font = HEADER_FONT;
         cell.alignment = { vertical: 'middle', horizontal: 'left' };
       }
-      if (rowNum === 1) {
-        ws.views = [{ state: 'frozen', ySplit: 1 }];
-        if (applyFilter) {
-          ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: colCount } };
-        }
+      if (applyFilter) {
+        ws.views = [{ state: 'frozen', ySplit: rowNum }];
+        ws.autoFilter = { from: { row: rowNum, column: 1 }, to: { row: rowNum, column: colCount } };
       }
     };
 
+    // ===== TAB 1: SUMMARY (Executive Summary + Caller-wise Summary Below) =====
+    const wsSum = wb.addWorksheet('Summary');
+    wsSum.columns = [
+      { key: 'c1', width: 32 },
+      { key: 'c2', width: 14 },
+      { key: 'c3', width: 14 },
+      { key: 'c4', width: 14 },
+      { key: 'c5', width: 14 },
+      { key: 'c6', width: 12 },
+      { key: 'c7', width: 10 },
+      { key: 'c8', width: 10 },
+      { key: 'c9', width: 12 },
+      { key: 'c10', width: 14 },
+    ];
+
+    const titleRow = wsSum.addRow([`${report.eventName} — Outreach Summary (${report.label})`]);
+    titleRow.font = { bold: true, size: 13, color: { argb: 'FF1E3A5F' } };
+    titleRow.height = 24;
+    wsSum.addRow([]);
+
+    const catHead = wsSum.addRow(['Category', 'Count', '% of Total']);
+    styleHeaderRow(wsSum, catHead.number, 3, false);
+
     if (report.mode === 'today' || report.mode === 'range') {
-      // Tab 1: Daily / Range Summary (Net Assigned vs Called vs Pending + Per-Caller Breakdown)
-      const wsSum = wb.addWorksheet('Summary');
-      wsSum.columns = [
-        { header: 'Caller / Metric', key: 'c1', width: 26 },
-        { header: 'Net Assigned', key: 'c2', width: 14 },
-        { header: 'Called (Done)', key: 'c3', width: 14 },
-        { header: 'Pending (Not Called)', key: 'c4', width: 18 },
-        { header: 'Completion %', key: 'c5', width: 14 },
-        { header: 'Confirmed', key: 'c6', width: 12 },
-        { header: 'Maybe', key: 'c7', width: 10 },
-        { header: 'Busy', key: 'c8', width: 10 },
-        { header: 'No Answer', key: 'c9', width: 12 },
-        { header: 'Not Int.', key: 'c10', width: 10 },
-        { header: 'Remove Group', key: 'c11', width: 14 },
-      ];
-      styleHeaderRow(wsSum, 11, 1, false);
-
       const t = report.totals;
-      const totRow = wsSum.addRow({
-        c1: `TEAM TOTAL (${report.label})`,
-        c2: t.netAssigned,
-        c3: t.called,
-        c4: t.pending,
-        c5: `${t.pctDone}%`,
-        c6: t.Confirmed,
-        c7: t.Maybe,
-        c8: t['Busy/Outstation'],
-        c9: t['No Answer'],
-        c10: t.notInterested,
-        c11: t.removeGroup,
-      });
-      totRow.height = 24;
-      totRow.font = { bold: true };
-      totRow.eachCell({ includeEmpty: true }, (cell) => {
-        cell.fill = SUB_FILL;
-        cell.border = THIN_BORDER;
-        cell.alignment = { vertical: 'middle' };
-      });
-
-      for (const p of report.perCaller) {
-        const r = wsSum.addRow({
-          c1: p.caller,
-          c2: p.netAssigned,
-          c3: p.called,
-          c4: p.pending,
-          c5: `${p.pct}%`,
-          c6: p.Confirmed,
-          c7: p.Maybe,
-          c8: p['Busy/Outstation'],
-          c9: p['No Answer'],
-          c10: p.notInterested,
-          c11: p.removeGroup,
-        });
+      const denom = t.netAssigned || 1;
+      const pctStr = (n) => `${((n / denom) * 100).toFixed(1)}%`;
+      const catRows = [
+        ['1. Confirmed', t.Confirmed, pctStr(t.Confirmed), OUTCOME_COLORS.Confirmed],
+        ['2. Maybe', t.Maybe, pctStr(t.Maybe), OUTCOME_COLORS.Maybe],
+        ['3. Busy / Outstation', t['Busy/Outstation'], pctStr(t['Busy/Outstation']), OUTCOME_COLORS['Busy/Outstation']],
+        ['4. No Answer', t['No Answer'], pctStr(t['No Answer']), OUTCOME_COLORS['No Answer']],
+        ['5. Not Interested', t.notInterested, pctStr(t.notInterested), OUTCOME_COLORS['Not Interested']],
+        ['6. Pending (Not Called)', t.pending, pctStr(t.pending), OUTCOME_COLORS['Pending (Not Called)']],
+      ];
+      for (const [label, count, pct, fillArgb] of catRows) {
+        const r = wsSum.addRow([label, count, pct]);
         r.height = 22;
-        r.eachCell({ includeEmpty: true }, (cell) => {
+        for (let i = 1; i <= 3; i += 1) {
+          const cell = r.getCell(i);
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
           cell.border = THIN_BORDER;
           cell.alignment = { vertical: 'middle' };
-        });
+        }
       }
-
-      // Tab 2: Pending (Not Called Yet)
-      const wsPend = wb.addWorksheet('Pending (Not Called)');
-      wsPend.columns = [
-        { header: 'Name', key: 'name', width: 24 },
-        { header: 'Phone', key: 'phone', width: 15 },
-        { header: 'Gender', key: 'gender', width: 11 },
-        { header: 'Segment', key: 'segment', width: 13 },
-        { header: 'Priority', key: 'priority', width: 10 },
-        { header: 'Assigned To', key: 'caller', width: 18 },
-        { header: 'Assigned Date', key: 'date', width: 15 },
-        { header: 'Imported History', key: 'history', width: 42 },
-      ];
-      styleHeaderRow(wsPend, 8);
-      wsPend.getColumn('phone').numFmt = '@';
-      for (const p of report.pending) {
-        const r = wsPend.addRow({
-          name: p.name,
-          phone: String(p.phone),
-          gender: p.gender,
-          segment: p.segment,
-          priority: p.is_priority ? 'Yes' : 'No',
-          caller: p.caller_name,
-          date: String(p.assigned_date || '').slice(0, 10),
-          history: p.imported_history || '',
-        });
-        r.height = 22;
-        r.eachCell({ includeEmpty: true }, (cell, colNum) => {
-          cell.border = THIN_BORDER;
-          cell.alignment = { vertical: 'middle', wrapText: colNum === 8 };
-        });
+      const totR = wsSum.addRow(['Total Net Assigned (Called + Pending)', t.netAssigned, '100.0%']);
+      totR.height = 24;
+      totR.font = { bold: true };
+      for (let i = 1; i <= 3; i += 1) {
+        totR.getCell(i).fill = SUB_FILL;
+        totR.getCell(i).border = THIN_BORDER;
+        totR.getCell(i).alignment = { vertical: 'middle' };
       }
+      const remR = wsSum.addRow(['Flagged: Remove from Group', t.removeGroup, pctStr(t.removeGroup)]);
+      remR.height = 21;
+      for (let i = 1; i <= 3; i += 1) remR.getCell(i).border = THIN_BORDER;
     } else {
-      // Tab 1: Executive Summary (Full Master or Pre-App Baseline)
-      const wsSum = wb.addWorksheet(report.mode === 'pre_app' ? 'Baseline Summary' : 'Summary');
-      wsSum.columns = [
-        { header: 'Category', key: 'cat', width: 28 },
-        { header: 'Count', key: 'count', width: 12 },
-        { header: '% of Active', key: 'pct', width: 14 },
+      const denom = report.activeTotal || 1;
+      const pctStr = (n) => `${((n / denom) * 100).toFixed(1)}%`;
+      const sc = report.summaryCounts;
+      const catRows = [
+        ['1. Confirmed', sc.Confirmed, pctStr(sc.Confirmed), OUTCOME_COLORS.Confirmed],
+        ['2. Maybe', sc.Maybe, pctStr(sc.Maybe), OUTCOME_COLORS.Maybe],
+        ['3. Busy / Outstation', sc['Busy/Outstation'], pctStr(sc['Busy/Outstation']), OUTCOME_COLORS['Busy/Outstation']],
+        ['4. No Answer', sc['No Answer'], pctStr(sc['No Answer']), OUTCOME_COLORS['No Answer']],
+        ['5. Not Interested', sc['Not Interested'], pctStr(sc['Not Interested']), OUTCOME_COLORS['Not Interested']],
+        ['6. Not Called', sc['Not Called'], pctStr(sc['Not Called']), OUTCOME_COLORS['Not Called']],
       ];
-      styleHeaderRow(wsSum, 3);
-      const pctStr = (n) => (report.activeTotal ? `${((n / report.activeTotal) * 100).toFixed(1)}%` : '0.0%');
-      for (const [label, count] of Object.entries(report.summaryCounts)) {
-        const r = wsSum.addRow({ cat: label, count, pct: pctStr(count) });
+      for (const [label, count, pct, fillArgb] of catRows) {
+        const r = wsSum.addRow([label, count, pct]);
         r.height = 22;
-        const fillArgb = OUTCOME_COLORS[label] || 'FFFFFFFF';
-        r.eachCell((cell) => {
+        for (let i = 1; i <= 3; i += 1) {
+          const cell = r.getCell(i);
           cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
           cell.border = THIN_BORDER;
           cell.alignment = { vertical: 'middle' };
-        });
+        }
       }
-      const totRow = wsSum.addRow({ cat: 'Total Active Contacts', count: report.activeTotal, pct: '100.0%' });
-      totRow.height = 24;
-      totRow.font = { bold: true };
-      totRow.eachCell((cell) => {
-        cell.fill = SUB_FILL;
-        cell.border = THIN_BORDER;
-        cell.alignment = { vertical: 'middle' };
+      const totR = wsSum.addRow(['Total Active Contacts', report.activeTotal, '100.0%']);
+      totR.height = 24;
+      totR.font = { bold: true };
+      for (let i = 1; i <= 3; i += 1) {
+        totR.getCell(i).fill = SUB_FILL;
+        totR.getCell(i).border = THIN_BORDER;
+        totR.getCell(i).alignment = { vertical: 'middle' };
+      }
+      const intR = wsSum.addRow(['Interested in Future Events', report.interestedTotal, pctStr(report.interestedTotal)]);
+      const remR = wsSum.addRow(['Flagged: Remove from Group', report.removeGroupTotal, pctStr(report.removeGroupTotal)]);
+      [intR, remR].forEach((r) => {
+        r.height = 21;
+        for (let i = 1; i <= 3; i += 1) r.getCell(i).border = THIN_BORDER;
       });
-      wsSum.addRow({});
-      const intRow = wsSum.addRow({ cat: 'Interested in Future Events', count: report.interestedTotal, pct: pctStr(report.interestedTotal) });
-      const niRow = wsSum.addRow({ cat: 'Flagged: Not Interested', count: report.notInterestedTotal, pct: pctStr(report.notInterestedTotal) });
-      const remRow = wsSum.addRow({ cat: 'Flagged: Remove from Group', count: report.removeGroupTotal, pct: pctStr(report.removeGroupTotal) });
-      [intRow, niRow, remRow].forEach((r) => {
-        r.height = 22;
-        r.eachCell((cell) => {
-          cell.border = THIN_BORDER;
-          cell.alignment = { vertical: 'middle' };
-        });
-      });
+    }
 
-      // Tab 2: Contacts
-      const ws1 = wb.addWorksheet('Contacts');
-      ws1.columns = [
-        { header: 'Name', key: 'name', width: 24 },
-        { header: 'Phone', key: 'phone', width: 15 },
-        { header: 'Gender', key: 'gender', width: 11 },
-        { header: 'Segment', key: 'segment', width: 14 },
-        { header: 'Priority', key: 'priority', width: 10 },
-        { header: 'Archived', key: 'archived', width: 10 },
-        { header: 'Outcome', key: 'outcome', width: 17 },
-        { header: 'Interested', key: 'interested', width: 12 },
-        { header: 'Not Interested', key: 'notInt', width: 14 },
-        { header: 'Remove Group', key: 'remove', width: 14 },
-        { header: 'Last Caller', key: 'lastCaller', width: 18 },
-        { header: 'Latest Note', key: 'note', width: 38 },
-        { header: 'Imported History', key: 'imported', width: 42 },
-      ];
-      styleHeaderRow(ws1, 13);
-      ws1.getColumn('phone').numFmt = '@';
+    // Caller-wise Summary right below on Tab 1
+    wsSum.addRow([]);
+    const callerSec = wsSum.addRow(['Caller-wise Breakdown']);
+    callerSec.font = { bold: true, size: 12, color: { argb: 'FF1E3A5F' } };
+    const ch = wsSum.addRow([
+      'Caller',
+      'Net Assigned',
+      'Called',
+      'Pending',
+      'Done %',
+      'Confirmed',
+      'Maybe',
+      'Busy',
+      'No Answer',
+      'Not Interested',
+    ]);
+    styleHeaderRow(wsSum, ch.number, 10, false);
 
-      for (const c of report.contacts) {
-        const outcomeLabel = c.outcome || 'Not Called';
-        const row = ws1.addRow({
-          name: c.name,
-          phone: String(c.phone),
-          gender: c.gender,
-          segment: c.segment,
-          priority: c.is_priority ? 'Yes' : 'No',
-          archived: c.is_archived ? 'Yes' : 'No',
-          outcome: outcomeLabel,
-          interested: c.is_interested ? 'Yes' : '',
-          notInt: (c.not_interested || c.outcome === 'Not Interested') ? 'Yes' : '',
-          remove: c.remove_from_group ? 'Yes' : '',
-          lastCaller: c.last_caller || '',
-          note: c.note || '',
-          imported: c.imported_history || '',
-        });
-        const longestText = Math.max(String(c.note || '').length, String(c.imported_history || '').length);
-        row.height = longestText > 120 ? 44 : longestText > 55 ? 30 : 22;
-        const fillArgb = (c.remove_from_group || c.not_interested)
-          ? 'FFFEE2E2'
-          : (OUTCOME_COLORS[outcomeLabel] || 'FFFFFFFF');
-        row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
-          cell.border = THIN_BORDER;
-          cell.alignment = { vertical: 'middle', wrapText: colNum >= 12 };
-        });
+    for (const p of report.perCaller || []) {
+      const r = wsSum.addRow([
+        p.caller,
+        p.netAssigned,
+        p.called,
+        p.pending,
+        `${p.pct}%`,
+        p.Confirmed,
+        p.Maybe,
+        p['Busy/Outstation'],
+        p['No Answer'],
+        p.notInterested,
+      ]);
+      r.height = 21;
+      for (let i = 1; i <= 10; i += 1) {
+        r.getCell(i).border = THIN_BORDER;
+        r.getCell(i).alignment = { vertical: 'middle' };
       }
     }
 
-    // Final Tab: Call Logs (for all 4 modes)
-    const ws2 = wb.addWorksheet('Call Logs');
+    // ===== TAB 2: CONTACTS (Single Auto-Sorted, Color-Coded View) =====
+    const ws2 = wb.addWorksheet('Contacts');
     ws2.columns = [
-      { header: 'Event', key: 'event', width: 22 },
-      { header: 'Contact', key: 'contact', width: 24 },
+      { header: 'S. No.', key: 'sno', width: 8 },
+      { header: 'Name', key: 'name', width: 24 },
       { header: 'Phone', key: 'phone', width: 15 },
-      { header: 'Caller', key: 'caller', width: 18 },
-      { header: 'Outcome', key: 'outcome', width: 17 },
-      { header: 'Interested', key: 'interested', width: 12 },
-      { header: 'Not Interested', key: 'notInt', width: 14 },
-      { header: 'Remove Group', key: 'remove', width: 14 },
-      { header: 'Callback Time', key: 'callback', width: 15 },
-      { header: 'Note', key: 'note', width: 42 },
-      { header: 'Logged At (IST)', key: 'createdAt', width: 20 },
+      { header: 'Gender', key: 'gender', width: 10 },
+      { header: 'Segment', key: 'segment', width: 12 },
+      { header: 'Priority', key: 'priority', width: 10 },
+      { header: 'Caller', key: 'caller', width: 16 },
+      { header: 'Outcome', key: 'outcome', width: 20 },
+      { header: 'Interested', key: 'interested', width: 11 },
+      { header: 'Remove Group', key: 'remove', width: 13 },
+      { header: 'Updated (IST)', key: 'date', width: 18 },
+      { header: 'Latest Note / History', key: 'note', width: 44 },
     ];
-    styleHeaderRow(ws2, 11);
+    styleHeaderRow(ws2, 1, 12, true);
     ws2.getColumn('phone').numFmt = '@';
 
-    for (const l of report.logs) {
-      const istStr = new Date(new Date(l.created_at).getTime() + 5.5 * 3600 * 1000)
-        .toISOString()
-        .replace('T', ' ')
-        .slice(0, 16);
+    (report.unifiedRows || []).forEach((c, i) => {
+      const displayNote = c.note || c.imported_history || '';
       const row = ws2.addRow({
-        event: l.event_name,
-        contact: l.contact_name,
-        phone: String(l.phone),
-        caller: l.caller_name || '',
-        outcome: l.outcome,
-        interested: l.is_interested ? 'Yes' : '',
-        notInt: (l.not_interested || l.outcome === 'Not Interested') ? 'Yes' : '',
-        remove: l.remove_from_group ? 'Yes' : '',
-        callback: l.callback_time || '',
-        note: l.note || '',
-        createdAt: istStr,
+        sno: i + 1,
+        name: c.name,
+        phone: String(c.phone),
+        gender: c.gender,
+        segment: c.segment,
+        priority: c.is_priority ? 'Yes' : '',
+        caller: c.caller || '',
+        outcome: c.outcome,
+        interested: c.is_interested ? 'Yes' : '',
+        remove: c.remove_from_group ? 'Yes' : '',
+        date: c.date_str || '',
+        note: displayNote,
       });
-      row.height = String(l.note || '').length > 60 ? 32 : 22;
-      const fillArgb = (l.remove_from_group || l.not_interested)
-        ? 'FFFEE2E2'
-        : (OUTCOME_COLORS[l.outcome] || 'FFFFFFFF');
+      row.height = displayNote.length > 100 ? 40 : displayNote.length > 50 ? 28 : 22;
+      const fillArgb = (c.remove_from_group || c.not_interested)
+        ? OUTCOME_COLORS['Not Interested']
+        : (OUTCOME_COLORS[c.outcome] || 'FFFFFFFF');
       row.eachCell({ includeEmpty: true }, (cell, colNum) => {
-        if (colNum === 5 || l.remove_from_group || l.not_interested) {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
-        }
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: fillArgb } };
         cell.border = THIN_BORDER;
-        cell.alignment = { vertical: 'middle', wrapText: colNum === 10 };
+        cell.alignment = { vertical: 'middle', wrapText: colNum === 12 };
       });
-    }
+    });
 
     const fileSuffix =
       report.mode === 'today'

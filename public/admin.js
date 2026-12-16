@@ -37,6 +37,7 @@ async function adminApi(url, opts = {}) {
     $('adminMain').classList.add('hidden');
     $('pinGate').classList.remove('hidden');
     $('lockBtn').classList.add('hidden');
+    $('pauseSiteBtn').classList.add('hidden');
     throw new Error('Invalid Admin PIN.');
   }
   if (!res.ok) throw new Error(data.error || 'Request failed');
@@ -52,6 +53,7 @@ async function unlock(pin) {
     $('pinGate').classList.add('hidden');
     $('adminMain').classList.remove('hidden');
     $('lockBtn').classList.remove('hidden');
+    $('pauseSiteBtn').classList.remove('hidden');
     await loadDashboard();
   } catch (err) {
     showToast(err.message);
@@ -71,7 +73,13 @@ async function loadDashboard() {
     params.set('search', $('filterSearch').value.trim());
 
     dashboard = await adminApi(`/api/admin/dashboard?${params.toString()}`);
-    $('adminEventBadge').textContent = dashboard.activeEvent?.name || 'Active';
+    $('adminEventBadge').textContent = dashboard.sitePaused
+      ? 'SITE PAUSED'
+      : (dashboard.activeEvent?.name || 'Active');
+    const pBtn = $('pauseSiteBtn');
+    pBtn.textContent = dashboard.sitePaused ? 'Resume Site' : 'Pause Site';
+    pBtn.classList.toggle('btn-danger', !dashboard.sitePaused);
+    pBtn.classList.toggle('btn-green', Boolean(dashboard.sitePaused));
 
     const evSel = $('filterEvent');
     const prevEv = evSel.value || String(dashboard.selectedEventId);
@@ -459,3 +467,21 @@ $('commitImportBtn').addEventListener('click', async () => {
 if (adminPin) {
   unlock(adminPin);
 }
+
+$('pauseSiteBtn').addEventListener('click', async () => {
+  const nextPaused = !dashboard?.sitePaused;
+  const msg = nextPaused
+    ? 'Pause the Caller site immediately? Callers will be blocked until you resume.'
+    : 'Resume the Caller site so callers can access it again?';
+  if (!confirm(msg)) return;
+  try {
+    await adminApi('/api/admin/settings/site-paused', {
+      method: 'POST',
+      body: JSON.stringify({ paused: nextPaused }),
+    });
+    showToast(nextPaused ? 'Caller site paused.' : 'Caller site resumed.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});

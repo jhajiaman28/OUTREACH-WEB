@@ -44,6 +44,23 @@ async function getUrgentMode(client) {
   return res.rows[0]?.value === 'true';
 }
 
+async function isSitePaused(client) {
+  const res = await client.query("SELECT value FROM settings WHERE key = 'site_paused'");
+  return res.rows[0]?.value === 'true';
+}
+
+async function requireSiteOpen(_req, res, next) {
+  try {
+    const pool = getPool();
+    if (await isSitePaused(pool)) {
+      return res.status(503).json({ paused: true, error: 'Outreach calling is currently paused by Admin.' });
+    }
+    return next();
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+}
+
 async function hydrateContacts(client, contactIds, activeEventId) {
   if (!contactIds.length) return [];
 
@@ -108,7 +125,7 @@ app.get('/health', async (_req, res) => {
 });
 
 // Caller bootstrap
-app.get('/api/bootstrap', async (_req, res) => {
+app.get('/api/bootstrap', requireSiteOpen, async (_req, res) => {
   try {
     const pool = getPool();
     const activeEvent = await getActiveEvent(pool);
@@ -126,7 +143,7 @@ app.get('/api/bootstrap', async (_req, res) => {
 });
 
 // Instant phone / name lookup (for incoming callbacks)
-app.get('/api/lookup', async (req, res) => {
+app.get('/api/lookup', requireSiteOpen, async (req, res) => {
   try {
     const raw = String(req.query.q || '').trim();
     if (raw.length < 3) return res.json({ results: [] });
@@ -158,7 +175,7 @@ app.get('/api/lookup', async (req, res) => {
 });
 
 // Quick edit contact name / gender (accessible from Caller card or Admin)
-app.patch('/api/contacts/:id', async (req, res) => {
+app.patch('/api/contacts/:id', requireSiteOpen, async (req, res) => {
   try {
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid contact ID.' });
@@ -193,7 +210,7 @@ app.patch('/api/contacts/:id', async (req, res) => {
 });
 
 // Caller queue (Pending Today + Done Today + Callbacks + Team Today)
-app.get('/api/caller/:callerId/queue', async (req, res) => {
+app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
   try {
     const callerId = Number(req.params.callerId);
     if (!Number.isInteger(callerId)) return res.status(400).json({ error: 'Invalid caller ID.' });
@@ -300,7 +317,7 @@ app.get('/api/caller/:callerId/queue', async (req, res) => {
 });
 
 // Atomic pull ("Take 5 Contacts") with strict Gender Priority Order + Segment + Same-Caller logic
-app.post('/api/caller/:callerId/pull', async (req, res) => {
+app.post('/api/caller/:callerId/pull', requireSiteOpen, async (req, res) => {
   const callerId = Number(req.params.callerId);
   const count = Math.min(Math.max(Number(req.body?.count) || 5, 1), 15);
   if (!Number.isInteger(callerId)) return res.status(400).json({ error: 'Invalid caller ID.' });
@@ -404,7 +421,7 @@ app.post('/api/caller/:callerId/pull', async (req, res) => {
 });
 
 // Log call outcome (Interested & Remove from group are mutually exclusive; Remove from group does NOT auto-archive)
-app.post('/api/caller/:callerId/log', async (req, res) => {
+app.post('/api/caller/:callerId/log', requireSiteOpen, async (req, res) => {
   const callerId = Number(req.params.callerId);
   const { contactId, outcome, isInterested, removeFromGroup, callbackTime, note } = req.body || {};
 
@@ -417,7 +434,7 @@ app.post('/api/caller/:callerId/log', async (req, res) => {
 
   const removeFlag = Boolean(removeFromGroup);
   const finalOutcome = removeFlag ? 'Not Interested' : outcome;
-  const interestedFlag = removeFlag ? false : Boolean(isInterested);
+  const interestedFlag = (removeFlag || finalOutcome === 'Not Interested') ? false : Boolean(isInterested);
 
   const pool = getPool();
   const client = await pool.connect();
@@ -476,7 +493,7 @@ app.post('/api/caller/:callerId/log', async (req, res) => {
 });
 
 // Caller returns remaining calls
-app.post('/api/caller/:callerId/release', async (req, res) => {
+app.post('/api/caller/:callerId/release', requireSiteOpen, async (req, res) => {
   try {
     const callerId = Number(req.params.callerId);
     const pool = getPool();
@@ -505,6 +522,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
     const todayIST = getTodayIST();
     const activeEvent = await getActiveEvent(pool);
     const urgentMode = await getUrgentMode(pool);
+    const sitePaused = await isSitePaused(pool);
 
     const eventsRes = await pool.query(
       'SELECT id, name, is_active, created_at FROM events ORDER BY is_active DESC, id DESC'
@@ -608,6 +626,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       selectedEventId,
       events: eventsRes.rows,
       urgentMode,
+      sitePaused,
       todayIST,
       stats,
       callers: callersRes.rows,
@@ -630,6 +649,22 @@ app.post('/api/admin/settings/urgent-mode', requireAdmin, async (req, res) => {
       [enabled ? 'true' : 'false']
     );
     res.json({ ok: true, urgentMode: enabled });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/settings/site-paused', requireAdmin, async (req, res) => {
+  try {
+    const paused = Boolean(req.body?.paused);
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO settings (key, value, updated_at)
+       VALUES ('site_paused', $1, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [paused ? 'true' : 'false']
+    );
+    res.json({ ok: true, sitePaused: paused });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

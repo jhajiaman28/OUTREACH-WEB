@@ -44,6 +44,13 @@ async function api(url, opts = {}) {
     ...opts,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 503 && data.paused) {
+    $('pickerSection').classList.add('hidden');
+    $('workspaceSection').classList.add('hidden');
+    $('pausedSection').classList.remove('hidden');
+    $('eventBadge').textContent = 'Paused';
+    throw new Error(data.error || 'Calling is paused.');
+  }
   if (!res.ok) throw new Error(data.error || 'Request failed');
   return data;
 }
@@ -327,9 +334,15 @@ window.openLogModal = function (contactId) {
   $('logModalBackdrop').classList.remove('hidden');
 };
 
-// Mutual exclusivity: Interested vs Remove from group
+// Mutual exclusivity: Interested vs Not Interested & Remove from group
 $('chkInterested').addEventListener('change', (e) => {
-  if (e.target.checked) $('chkRemoveGroup').checked = false;
+  if (e.target.checked) {
+    $('chkRemoveGroup').checked = false;
+    if (selectedOutcome === 'Not Interested') {
+      selectedOutcome = '';
+      document.querySelectorAll('.outcome-btn').forEach((b) => b.classList.remove('selected'));
+    }
+  }
 });
 $('chkRemoveGroup').addEventListener('change', (e) => {
   if (e.target.checked) {
@@ -435,6 +448,7 @@ document.querySelectorAll('.outcome-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     selectedOutcome = btn.dataset.outcome;
     if (selectedOutcome !== 'Not Interested') $('chkRemoveGroup').checked = false;
+    if (selectedOutcome === 'Not Interested') $('chkInterested').checked = false;
     document.querySelectorAll('.outcome-btn').forEach((b) => b.classList.remove('selected'));
     btn.classList.add('selected');
   });

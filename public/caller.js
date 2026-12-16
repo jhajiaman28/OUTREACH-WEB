@@ -154,9 +154,12 @@ function formatCounts(counts) {
   return entries.map(([k, v]) => `${v}× ${k}`).join(' • ');
 }
 
-function segmentBadgeHtml(seg) {
-  const isGsvm = String(seg || '').trim().toLowerCase() === 'gsvm';
-  return `<span class="badge ${isGsvm ? 'badge-gsvm' : ''}">${escapeHtml(seg)}</span>`;
+function segmentBadgeHtml(seg, batch) {
+  const s = String(seg || 'General').trim();
+  const b = String(batch || '').trim();
+  const isGsvm = s.toLowerCase() === 'gsvm';
+  const label = b ? `${s} · ${b}` : s;
+  return `<span class="badge ${isGsvm ? 'badge-gsvm' : ''}">${escapeHtml(label)}</span>`;
 }
 
 function renderContactCard(c, { isDoneCard = false, isLookup = false } = {}) {
@@ -189,7 +192,7 @@ function renderContactCard(c, { isDoneCard = false, isLookup = false } = {}) {
         </div>
       </div>
       <div class="badges-row">
-        ${segmentBadgeHtml(c.segment)}
+        ${segmentBadgeHtml(c.segment, c.batch)}
         <span class="badge">${escapeHtml(c.gender)}</span>
         ${isLookup && c.last_caller_name ? `<span class="badge badge-blue">Last: ${escapeHtml(c.last_caller_name)}</span>` : ''}
         ${cbBadge}
@@ -287,7 +290,7 @@ function renderTeamCards() {
           </div>
           <div class="badges-row">
             <span class="badge badge-blue">${escapeHtml(t.caller_name)}</span>
-            ${segmentBadgeHtml(t.segment)}
+            ${segmentBadgeHtml(t.segment, t.batch)}
             ${t.outcome ? `<span class="badge">${escapeHtml(t.outcome)}</span>` : ''}
             ${t.is_interested ? '<span class="badge badge-green">Interested</span>' : ''}
             ${t.not_interested && t.outcome !== 'Not Interested' ? '<span class="badge badge-muted-red">Not Interested</span>' : ''}

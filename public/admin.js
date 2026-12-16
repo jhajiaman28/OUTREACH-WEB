@@ -66,6 +66,8 @@ async function loadDashboard() {
     if ($('filterEvent').value) params.set('eventId', $('filterEvent').value);
     params.set('outcome', $('filterOutcome').value);
     params.set('segment', $('filterSegment').value);
+    params.set('batch', $('filterBatch').value);
+    params.set('gender', $('filterGender').value);
     params.set('interested', String($('fInterested').checked));
     params.set('removeGroup', String($('fRemove').checked));
     params.set('priority', String($('fPriority').checked));
@@ -164,7 +166,7 @@ function renderContacts() {
             <span class="contact-phone">${escapeHtml(c.phone)}</span>
             <div style="margin-top:4px; display:flex; gap:4px; flex-wrap:wrap;">${tags.join('')}</div>
           </td>
-          <td>${escapeHtml(c.gender)}<br /><span class="${segCls}">${escapeHtml(c.segment)}</span></td>
+          <td>${escapeHtml(c.gender)}<br /><span class="${segCls}">${escapeHtml(c.batch ? `${c.segment} · ${c.batch}` : c.segment)}</span></td>
           <td class="admin-outcome-cell"><strong>${escapeHtml(c.event_outcome || 'Not Called')}</strong></td>
           <td style="font-size:12px;">
             ${c.assigned_caller_name ? `<span class="badge badge-blue">Today: ${escapeHtml(c.assigned_caller_name)}</span><br/>` : ''}
@@ -186,33 +188,32 @@ function renderContacts() {
     .join('');
 }
 
-window.editAdminContact = async function (id) {
+let activeAdminEditContactId = null;
+
+window.editAdminContact = function (id) {
   const c = (dashboard?.contacts || []).find((x) => x.id === id);
   if (!c) return;
-  const nextName = prompt('Edit Contact Name:', c.name);
-  if (nextName === null || !nextName.trim()) return;
-  const nextGender = prompt('Edit Gender (Male / Female / Unknown):', c.gender || 'Unknown');
-  if (nextGender === null) return;
-  const nextSegment = prompt('Edit Segment (e.g. GSVM, General):', c.segment || 'General');
-  if (nextSegment === null) return;
-  try {
-    await fetch(`/api/contacts/${id}`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: nextName.trim(),
-        gender: nextGender.trim(),
-        segment: nextSegment.trim(),
-      }),
-    });
-    showToast('Contact updated.');
-    await loadDashboard();
-  } catch (err) {
-    showToast(err.message);
-  }
+  activeAdminEditContactId = id;
+  $('adminEditTitle').textContent = 'Edit Contact';
+  $('adminEditSub').textContent = `+91 ${c.phone}`;
+  $('adminEditName').value = c.name || '';
+  $('adminEditGender').value = c.gender || 'Unknown';
+  $('adminEditSegment').value = c.segment || 'General';
+  $('adminEditBatch').value = c.batch || '';
+  $('adminEditPriority').checked = Boolean(c.is_priority);
+  $('adminEditModalBackdrop').classList.remove('hidden');
 };
 
 function renderCallers() {
+  const po = dashboard.priorityOrder || [];
+  if ($('prioRank1')) $('prioRank1').value = po[0] || '';
+  if ($('prioRank2')) $('prioRank2').value = po[1] || '';
+  if ($('prioRank3')) $('prioRank3').value = po[2] || '';
+  if ($('priorityActiveBanner')) {
+    $('priorityActiveBanner').innerHTML = po.length
+      ? `<strong style="color:#1d4ed8;">Active: ${po.map((x, i) => `${i + 1}. ${escapeHtml(x)}`).join(' → ')}</strong>`
+      : 'No custom priority order active (uses ★ Priority only).';
+  }
   const btn = $('urgentToggleBtn');
   btn.textContent = dashboard.urgentMode ? 'ON (Urgent)' : 'OFF (Normal)';
   btn.className = dashboard.urgentMode ? 'btn btn-sm btn-danger' : 'btn btn-sm';
@@ -614,12 +615,60 @@ $('selectAllCallersChk').addEventListener('change', (e) => {
   });
 });
 
+let distRules = [];
+
+function renderDistRuleChips() {
+  const wrap = $('distRuleChips');
+  if (!wrap) return;
+  if (!distRules.length) {
+    wrap.innerHTML = '<span class="muted" style="font-size:11px;">No combo added — applies to all matching contacts (or current dropdown if selected).</span>';
+    return;
+  }
+  wrap.innerHTML = distRules
+    .map((r, i) => {
+      const gLbl = r.gender === 'Male' ? 'Boys' : r.gender === 'Female' ? 'Girls' : 'All';
+      const bLbl = r.batch === 'ALL' ? 'All Batches' : r.batch;
+      return `<span class="badge badge-blue" style="display:inline-flex; align-items:center; gap:5px; padding:4px 8px;">${escapeHtml(bLbl)} · ${gLbl} <button style="border:none; background:none; color:#1d4ed8; font-weight:700; cursor:pointer; padding:0;" onclick="removeDistRule(${i})">×</button></span>`;
+    })
+    .join('');
+}
+
+window.removeDistRule = function (idx) {
+  distRules.splice(idx, 1);
+  renderDistRuleChips();
+};
+
+$('addDistRuleBtn').addEventListener('click', () => {
+  const batch = $('ruleBatchSelect').value || 'ALL';
+  const gender = $('ruleGenderSelect').value || 'All';
+  if (batch === 'ALL' && gender === 'All') return showToast('Pick a Batch or Gender first.');
+  if (!distRules.some((r) => r.batch === batch && r.gender === gender)) {
+    distRules.push({ batch, gender });
+  }
+  $('ruleBatchSelect').value = 'ALL';
+  $('ruleGenderSelect').value = 'All';
+  renderDistRuleChips();
+});
+renderDistRuleChips();
+
 $('distributeBtn').addEventListener('click', async () => {
   const callerIds = [...document.querySelectorAll('.caller-chk:checked')].map((c) => Number(c.value));
   if (!callerIds.length) return showToast('Tick at least one active caller first.');
-  const poolMode = $('distributePoolSelect').value;
-  const label = poolMode === 'no_answer_only' ? 'No Answer + Not Called' : 'All Eligible (incl. Maybe)';
-  if (!confirm(`Distribute all unassigned "${label}" contacts evenly across ${callerIds.length} selected caller(s)?`)) {
+  const outcomes = [...document.querySelectorAll('.dist-outcome-chk:checked')].map((c) => c.value);
+  if (!outcomes.length) return showToast('Tick at least one outcome category first.');
+
+  const effectiveRules = [...distRules];
+  if (!effectiveRules.length) {
+    const b = $('ruleBatchSelect').value || 'ALL';
+    const g = $('ruleGenderSelect').value || 'All';
+    if (b !== 'ALL' || g !== 'All') effectiveRules.push({ batch: b, gender: g });
+  }
+
+  const ruleText = effectiveRules.length
+    ? effectiveRules.map((r) => `${r.batch} (${r.gender === 'Male' ? 'Boys' : r.gender === 'Female' ? 'Girls' : 'All'})`).join(' + ')
+    : 'All Batches & Genders';
+
+  if (!confirm(`Distribute [${outcomes.join(', ')}] for [${ruleText}] evenly across ${callerIds.length} caller(s)?`)) {
     return;
   }
   const btn = $('distributeBtn');
@@ -628,7 +677,7 @@ $('distributeBtn').addEventListener('click', async () => {
   try {
     const res = await adminApi('/api/admin/callers/distribute', {
       method: 'POST',
-      body: JSON.stringify({ callerIds, poolMode }),
+      body: JSON.stringify({ callerIds, outcomes, rules: effectiveRules }),
     });
     const parts = (res.breakdown || []).map((b) => `${escapeHtml(b.name)}: <strong>${b.count}</strong>`).join(' • ');
     $('distributeResultBox').classList.remove('hidden');
@@ -646,6 +695,82 @@ $('distributeBtn').addEventListener('click', async () => {
   } finally {
     btn.disabled = false;
     btn.textContent = 'Distribute Evenly';
+  }
+});
+
+$('closeAdminEditModal').addEventListener('click', () => {
+  $('adminEditModalBackdrop').classList.add('hidden');
+  activeAdminEditContactId = null;
+});
+
+$('saveAdminEditBtn').addEventListener('click', async () => {
+  if (!activeAdminEditContactId) return;
+  const name = $('adminEditName').value.trim();
+  if (!name) return showToast('Name cannot be empty.');
+  try {
+    await fetch(`/api/contacts/${activeAdminEditContactId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        gender: $('adminEditGender').value,
+        segment: $('adminEditSegment').value.trim() || 'General',
+        batch: $('adminEditBatch').value,
+        isPriority: $('adminEditPriority').checked,
+      }),
+    });
+    $('adminEditModalBackdrop').classList.add('hidden');
+    activeAdminEditContactId = null;
+    showToast('Contact updated.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('bulkBatchBtn').addEventListener('click', async () => {
+  const val = $('bulkBatchSelect').value;
+  if (!val) return showToast('Pick a batch first.');
+  const ids = getSelectedContactIds();
+  if (!ids.length) return showToast('Select at least one contact first.');
+  const batch = val === '__CLEAR__' ? '' : val;
+  try {
+    await adminApi('/api/admin/contacts/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ contactIds: ids, action: 'set_batch', batch }),
+    });
+    showToast(batch ? `Tagged ${ids.length} contact(s) as ${batch}.` : `Cleared batch on ${ids.length} contact(s).`);
+    $('bulkBatchSelect').value = '';
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('savePriorityOrderBtn').addEventListener('click', async () => {
+  const priorityOrder = [$('prioRank1').value, $('prioRank2').value, $('prioRank3').value].filter(Boolean);
+  try {
+    await adminApi('/api/admin/settings/priority-order', {
+      method: 'POST',
+      body: JSON.stringify({ priorityOrder }),
+    });
+    showToast('Priority order saved.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('clearPriorityOrderBtn').addEventListener('click', async () => {
+  try {
+    await adminApi('/api/admin/settings/priority-order', {
+      method: 'POST',
+      body: JSON.stringify({ priorityOrder: [] }),
+    });
+    showToast('Priority order cleared.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
   }
 });
 

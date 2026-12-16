@@ -49,6 +49,30 @@ async function isSitePaused(client) {
   return res.rows[0]?.value === 'true';
 }
 
+async function getPriorityOrder(client) {
+  const res = await client.query("SELECT value FROM settings WHERE key = 'priority_order'");
+  if (!res.rows[0]?.value) return [];
+  try {
+    const arr = JSON.parse(res.rows[0].value);
+    return Array.isArray(arr) ? arr.map((s) => String(s || '').trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+function getPriorityRankForContact(contact, priorityOrder) {
+  if (!priorityOrder || !priorityOrder.length) return 99;
+  const b = String(contact.batch || '').trim().toLowerCase();
+  const seg = String(contact.segment || '').trim().toLowerCase();
+  for (let i = 0; i < priorityOrder.length; i += 1) {
+    const token = String(priorityOrder[i] || '').trim().toLowerCase();
+    if (!token) continue;
+    if (b && b === token) return i + 1;
+    if (seg && seg === token) return i + 1;
+  }
+  return 99;
+}
+
 async function requireSiteOpen(_req, res, next) {
   try {
     const pool = getPool();
@@ -65,7 +89,7 @@ async function hydrateContacts(client, contactIds, activeEventId) {
   if (!contactIds.length) return [];
 
   const contactsRes = await client.query(
-    `SELECT c.id, c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
+    `SELECT c.id, c.name, c.phone, c.gender, c.segment, COALESCE(c.batch, '') AS batch, c.is_priority, c.is_archived,
             c.imported_history, c.last_caller_id, lc.name AS last_caller_name,
             c.assigned_caller_id, c.assigned_date
      FROM contacts c
@@ -181,7 +205,7 @@ app.patch('/api/contacts/:id', requireSiteOpen, async (req, res) => {
     if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid contact ID.' });
 
     const pool = getPool();
-    const cur = await pool.query('SELECT id, name, gender, segment FROM contacts WHERE id = $1', [id]);
+    const cur = await pool.query("SELECT id, name, gender, segment, COALESCE(batch, '') AS batch, is_priority FROM contacts WHERE id = $1", [id]);
     if (!cur.rows.length) return res.status(404).json({ error: 'Contact not found.' });
 
     const existing = cur.rows[0];
@@ -195,13 +219,17 @@ app.patch('/api/contacts/:id', requireSiteOpen, async (req, res) => {
       req.body?.segment !== undefined && String(req.body.segment).trim()
         ? normalizeSegment(req.body.segment)
         : existing.segment;
+    const nextBatch =
+      req.body?.batch !== undefined ? String(req.body.batch || '').trim().toUpperCase() : existing.batch;
+    const nextPriority =
+      req.body?.isPriority !== undefined ? Boolean(req.body.isPriority) : existing.is_priority;
 
     const updated = await pool.query(
       `UPDATE contacts
-       SET name = $1, gender = $2, segment = $3, updated_at = NOW()
-       WHERE id = $4
-       RETURNING id, name, phone, gender, segment`,
-      [nextName, nextGender, nextSegment, id]
+       SET name = $1, gender = $2, segment = $3, batch = $4, is_priority = $5, updated_at = NOW()
+       WHERE id = $6
+       RETURNING id, name, phone, gender, segment, batch, is_priority`,
+      [nextName, nextGender, nextSegment, nextBatch, nextPriority, id]
     );
     res.json({ ok: true, contact: updated.rows[0] });
   } catch (err) {
@@ -248,7 +276,7 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
       ),
       pool.query(
         `SELECT * FROM (
-           SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
+           SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, COALESCE(c.batch, '') AS batch, c.is_priority,
                   ca.id AS caller_id, ca.name AS caller_name,
                   'Pending' AS status,
                   NULL::text AS outcome,
@@ -360,6 +388,8 @@ async function pullContactsForCaller(pool, callerId, count) {
     const todayIST = getTodayIST();
     const activeEvent = await getActiveEvent(client);
     const urgentMode = await getUrgentMode(client);
+    const priorityOrder = await getPriorityOrder(client);
+    const prioLower = priorityOrder.map((x) => x.toLowerCase());
 
     const callerRes = await client.query(
       'SELECT id, name, gender, segments, is_active FROM callers WHERE id = $1',
@@ -385,6 +415,12 @@ async function pullContactsForCaller(pool, callerId, count) {
                     CASE c.gender WHEN 'Male' THEN 1 WHEN 'Unknown' THEN 2 ELSE 3 END
                 END AS gender_rank,
                 c.is_priority,
+                CASE
+                  WHEN array_length($10::text[], 1) IS NULL THEN 99
+                  WHEN LOWER(COALESCE(c.batch, '')) <> '' AND array_position($10::text[], LOWER(c.batch)) IS NOT NULL THEN array_position($10::text[], LOWER(c.batch))
+                  WHEN array_position($10::text[], LOWER(c.segment)) IS NOT NULL THEN array_position($10::text[], LOWER(c.segment))
+                  ELSE 99
+                END AS prio_rank,
                 (c.last_caller_id = $1) AS is_same_caller,
                 EXISTS (
                   SELECT 1 FROM call_logs l0
@@ -415,7 +451,7 @@ async function pullContactsForCaller(pool, callerId, count) {
              OR lc.is_active = FALSE
              OR lc.last_active_at < NOW() - INTERVAL '7 days'
            )
-         ORDER BY gender_rank ASC, c.is_priority DESC, is_same_caller DESC, called_in_event ASC, c.id ASC
+         ORDER BY gender_rank ASC, c.is_priority DESC, prio_rank ASC, is_same_caller DESC, called_in_event ASC, c.id ASC
          LIMIT $9
          FOR UPDATE OF c SKIP LOCKED
        )
@@ -436,6 +472,7 @@ async function pullContactsForCaller(pool, callerId, count) {
         TERMINAL_OUTCOMES,
         urgentMode,
         count,
+        prioLower,
       ]
     );
 
@@ -739,6 +776,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
     const activeEvent = await getActiveEvent(pool);
     const urgentMode = await getUrgentMode(pool);
     const sitePaused = await isSitePaused(pool);
+    const priorityOrder = await getPriorityOrder(pool);
 
     const eventsRes = await pool.query(
       'SELECT id, name, is_active, created_at FROM events ORDER BY is_active DESC, id DESC'
@@ -761,7 +799,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
     );
 
     const contactsRes = await pool.query(
-      `SELECT c.id, c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
+      `SELECT c.id, c.name, c.phone, c.gender, c.segment, COALESCE(c.batch, '') AS batch, c.is_priority, c.is_archived,
               c.imported_history, c.last_caller_id, lc.name AS last_caller_name,
               c.assigned_caller_id, ac.name AS assigned_caller_name, c.assigned_date,
               ll.outcome AS event_outcome,
@@ -814,6 +852,8 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
     const {
       outcome = 'ALL',
       segment = 'ALL',
+      batch = 'ALL',
+      gender = 'ALL',
       interested = 'false',
       removeGroup = 'false',
       priority = 'false',
@@ -826,6 +866,9 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
     const filtered = allContacts.filter((c) => {
       if (showArchived !== 'true' && c.is_archived) return false;
       if (segment !== 'ALL' && c.segment.toLowerCase() !== String(segment).toLowerCase()) return false;
+      if (batch === 'NONE' && c.batch) return false;
+      if (batch !== 'ALL' && batch !== 'NONE' && String(c.batch || '').toLowerCase() !== String(batch).toLowerCase()) return false;
+      if (gender !== 'ALL' && String(c.gender || '').toLowerCase() !== String(gender).toLowerCase()) return false;
       if (outcome === 'NOT_CALLED' && c.event_outcome) return false;
       if (outcome === 'Not Interested' && c.event_outcome !== 'Not Interested' && !c.event_not_interested) return false;
       if (outcome !== 'ALL' && outcome !== 'NOT_CALLED' && outcome !== 'Not Interested' && c.event_outcome !== outcome) return false;
@@ -834,7 +877,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       if (priority === 'true' && !c.is_priority) return false;
       if (assignedOnly === 'true' && !c.assigned_caller_name) return false;
       if (q) {
-        const hay = `${c.name} ${c.phone} ${c.segment} ${c.event_note || ''}`.toLowerCase();
+        const hay = `${c.name} ${c.phone} ${c.segment} ${c.batch || ''} ${c.event_note || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -846,6 +889,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       events: eventsRes.rows,
       urgentMode,
       sitePaused,
+      priorityOrder,
       todayIST,
       stats,
       callers: callersRes.rows,
@@ -868,6 +912,22 @@ app.post('/api/admin/settings/urgent-mode', requireAdmin, async (req, res) => {
       [enabled ? 'true' : 'false']
     );
     res.json({ ok: true, urgentMode: enabled });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/settings/priority-order', requireAdmin, async (req, res) => {
+  try {
+    const raw = Array.isArray(req.body?.priorityOrder) ? req.body.priorityOrder : [];
+    const cleaned = [...new Set(raw.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 3);
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO settings (key, value) VALUES ('priority_order', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [JSON.stringify(cleaned)]
+    );
+    res.json({ ok: true, priorityOrder: cleaned });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -939,7 +999,24 @@ app.put('/api/admin/callers/:id', requireAdmin, async (req, res) => {
 app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
   const rawIds = Array.isArray(req.body?.callerIds) ? req.body.callerIds : [];
   const callerIds = [...new Set(rawIds.map(Number).filter(Number.isInteger))];
+  const rawOutcomes = Array.isArray(req.body?.outcomes) ? req.body.outcomes.map((x) => String(x || '').trim()).filter(Boolean) : null;
   const poolMode = req.body?.poolMode === 'all_eligible' ? 'all_eligible' : 'no_answer_only';
+  const selectedOutcomes =
+    rawOutcomes && rawOutcomes.length
+      ? rawOutcomes
+      : poolMode === 'all_eligible'
+        ? ['Not Called', 'No Answer', 'Maybe', 'Busy/Outstation']
+        : ['Not Called', 'No Answer'];
+  const includeNotCalled = selectedOutcomes.includes('Not Called');
+  const outcomeList = selectedOutcomes.filter((o) => o !== 'Not Called');
+  const rawRules = Array.isArray(req.body?.rules) ? req.body.rules : [];
+  const rules = rawRules
+    .map((r) => ({
+      batch: String(r?.batch || 'ALL').trim().toUpperCase(),
+      gender: String(r?.gender || 'All').trim(),
+    }))
+    .filter((r) => r.batch !== 'ALL' || r.gender !== 'All');
+
   if (!callerIds.length) {
     return res.status(400).json({ error: 'Select at least one active caller.' });
   }
@@ -950,6 +1027,7 @@ app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
     await client.query('BEGIN');
     const todayIST = getTodayIST();
     const activeEvent = await getActiveEvent(client);
+    const priorityOrder = await getPriorityOrder(client);
 
     const callersRes = await client.query(
       `SELECT id, name, gender, segments
@@ -970,7 +1048,7 @@ app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
 
     // Lock and fetch all eligible unassigned contacts in 1 query
     const poolRes = await client.query(
-      `SELECT c.id, c.gender, c.segment, c.is_priority, c.last_caller_id,
+      `SELECT c.id, c.gender, c.segment, COALESCE(c.batch, '') AS batch, c.is_priority, c.last_caller_id,
               ll.outcome AS latest_outcome
        FROM contacts c
        LEFT JOIN LATERAL (
@@ -995,20 +1073,36 @@ app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
              AND (ltoday.created_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date
          )
          AND (
-           $4::text = 'all_eligible'
-           OR ll.outcome IS NULL
-           OR ll.outcome = 'No Answer'
+           ($4::boolean = TRUE AND ll.outcome IS NULL)
+           OR (ll.outcome = ANY($5::text[]))
          )
        ORDER BY c.id ASC
        FOR UPDATE OF c SKIP LOCKED`,
-      [activeEvent.id, todayIST, TERMINAL_OUTCOMES, poolMode]
+      [activeEvent.id, todayIST, TERMINAL_OUTCOMES, includeNotCalled, outcomeList]
     );
 
-    const remaining = poolRes.rows.map((r) => ({
-      ...r,
-      segLower: String(r.segment || 'General').trim().toLowerCase(),
-      calledInEvent: r.latest_outcome ? 1 : 0,
-    }));
+    const matchesRule = (c, rule) => {
+      if (rule.batch !== 'ALL') {
+        const cb = String(c.batch || '').trim().toUpperCase();
+        const cs = String(c.segment || '').trim().toUpperCase();
+        if (rule.batch === 'GENERAL' && cs !== 'GENERAL') return false;
+        if (rule.batch === 'GSVM' && cs !== 'GSVM') return false;
+        if (rule.batch !== 'GENERAL' && rule.batch !== 'GSVM' && cb !== rule.batch) return false;
+      }
+      if (rule.gender !== 'All' && String(c.gender || '').toLowerCase() !== rule.gender.toLowerCase()) {
+        return false;
+      }
+      return true;
+    };
+
+    const remaining = poolRes.rows
+      .filter((r) => !rules.length || rules.some((rule) => matchesRule(r, rule)))
+      .map((r) => ({
+        ...r,
+        segLower: String(r.segment || 'General').trim().toLowerCase(),
+        prioRank: getPriorityRankForContact(r, priorityOrder),
+        calledInEvent: r.latest_outcome ? 1 : 0,
+      }));
 
     const genderRank = (callerGender, contactGender) => {
       if (callerGender === 'Female') {
@@ -1031,7 +1125,7 @@ app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
           const c = remaining[i];
           if (!ca.allowAny && !ca.lowerSegs.includes(c.segLower)) continue;
           const gRank = genderRank(ca.gender, c.gender);
-          const prio = c.is_priority ? 0 : 1;
+          const prio = (c.is_priority ? 0 : 100) + (c.prioRank || 99);
           const same = c.last_caller_id === ca.id ? 0 : 1;
           const called = c.calledInEvent;
           const key = [gRank, prio, same, called, c.id];
@@ -1155,7 +1249,7 @@ app.post('/api/admin/contacts', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/contacts/bulk', requireAdmin, async (req, res) => {
   try {
-    const { contactIds = [], action, callerId } = req.body || {};
+    const { contactIds = [], action, callerId, batch } = req.body || {};
     const ids = contactIds.map(Number).filter(Number.isInteger);
     if (!ids.length) return res.status(400).json({ error: 'Select at least one contact.' });
 
@@ -1184,6 +1278,12 @@ app.post('/api/admin/contacts/bulk', requireAdmin, async (req, res) => {
       await pool.query(
         'UPDATE contacts SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW() WHERE id = ANY($1::int[])',
         [ids]
+      );
+    } else if (action === 'set_batch') {
+      const nextBatch = String(batch || '').trim().toUpperCase();
+      await pool.query(
+        'UPDATE contacts SET batch = $1, updated_at = NOW() WHERE id = ANY($2::int[])',
+        [nextBatch, ids]
       );
     } else {
       return res.status(400).json({ error: 'Unknown bulk action.' });
@@ -1445,7 +1545,7 @@ async function buildScopedReport(pool, { eventId, mode, fromDate, toDate }) {
         [eventId, from, to]
       ),
       pool.query(
-        `SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
+        `SELECT c.id AS contact_id, c.name, c.phone, c.gender, c.segment, COALESCE(c.batch, '') AS batch, c.is_priority, c.is_archived,
                 ca.id AS caller_id, ca.name AS caller_name, c.assigned_date, c.imported_history
          FROM contacts c
          JOIN callers ca ON ca.id = c.assigned_caller_id

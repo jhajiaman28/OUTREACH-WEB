@@ -57,6 +57,23 @@
               <option value="Not Interested">Not Interested</option>
             </select>
             <select id="filterSegment"><option value="ALL">All Segments</option></select>
+            <select id="filterBatch">
+              <option value="ALL">All Batches</option>
+              <option value="P2">P2</option>
+              <option value="Q2">Q2</option>
+              <option value="R2">R2</option>
+              <option value="S2">S2</option>
+              <option value="T2">T2</option>
+              <option value="U2">U2</option>
+              <option value="HBTU">HBTU</option>
+              <option value="NONE">No Batch</option>
+            </select>
+            <select id="filterGender">
+              <option value="ALL">All Genders</option>
+              <option value="Male">Boys (Male)</option>
+              <option value="Female">Girls (Female)</option>
+              <option value="Unknown">Unknown</option>
+            </select>
             <input type="text" id="filterSearch" placeholder="Search name, phone, note..." />
           </div>
           <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
@@ -74,6 +91,18 @@
             <select id="bulkCallerSelect" style="width:auto; padding:6px 10px;"></select>
             <button id="bulkAssignBtn" class="btn btn-sm btn-primary">Assign Selected</button>
             <button id="bulkUnassignBtn" class="btn btn-sm">Unassign Selected</button>
+            <select id="bulkBatchSelect" style="width:auto; padding:6px 10px;">
+              <option value="">Set Batch...</option>
+              <option value="P2">P2</option>
+              <option value="Q2">Q2</option>
+              <option value="R2">R2</option>
+              <option value="S2">S2</option>
+              <option value="T2">T2</option>
+              <option value="U2">U2</option>
+              <option value="HBTU">HBTU</option>
+              <option value="__CLEAR__">Clear Batch</option>
+            </select>
+            <button id="bulkBatchBtn" class="btn btn-sm">Apply Batch</button>
             <button id="bulkArchiveBtn" class="btn btn-sm btn-danger">Archive Selected</button>
           </div>
         </div>
@@ -120,18 +149,93 @@
           <button id="urgentToggleBtn" class="btn btn-sm">OFF</button>
         </div>
 
-        <div class="card" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; justify-content:space-between;">
-          <div>
-            <strong>Distribute Contacts Evenly</strong>
-            <div class="muted">Tick callers below, pick a pool, and split matching contacts evenly.</div>
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+            <div>
+              <strong>Priority Order (Auto-Pull &amp; Assign)</strong>
+              <div id="priorityActiveBanner" class="muted">No custom priority order active (uses ★ Priority only).</div>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button id="savePriorityOrderBtn" class="btn btn-sm btn-primary">Save Priority</button>
+              <button id="clearPriorityOrderBtn" class="btn btn-sm">Clear</button>
+            </div>
           </div>
-          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-            <select id="distributePoolSelect" style="width:auto; padding:6px 10px;">
-              <option value="no_answer_only">No Answer + Not Called only</option>
-              <option value="all_eligible">All Eligible (incl. Maybe)</option>
+          <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:8px;">
+            <select id="prioRank1">
+              <option value="">1st Priority...</option>
+              <option value="HBTU">HBTU</option>
+              <option value="GSVM">GSVM (All)</option>
+              <option value="T2">T2</option>
+              <option value="S2">S2</option>
+              <option value="R2">R2</option>
+              <option value="Q2">Q2</option>
+              <option value="P2">P2</option>
+              <option value="U2">U2</option>
+              <option value="General">General</option>
             </select>
+            <select id="prioRank2">
+              <option value="">2nd Priority...</option>
+              <option value="HBTU">HBTU</option>
+              <option value="GSVM">GSVM (All)</option>
+              <option value="T2">T2</option>
+              <option value="S2">S2</option>
+              <option value="R2">R2</option>
+              <option value="Q2">Q2</option>
+              <option value="P2">P2</option>
+              <option value="U2">U2</option>
+              <option value="General">General</option>
+            </select>
+            <select id="prioRank3">
+              <option value="">3rd Priority...</option>
+              <option value="HBTU">HBTU</option>
+              <option value="GSVM">GSVM (All)</option>
+              <option value="T2">T2</option>
+              <option value="S2">S2</option>
+              <option value="R2">R2</option>
+              <option value="Q2">Q2</option>
+              <option value="P2">P2</option>
+              <option value="U2">U2</option>
+              <option value="General">General</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+            <div>
+              <strong>Distribute Contacts Evenly</strong>
+              <div class="muted">Tick callers below, select outcomes &amp; optional Batch/Gender rules, then split evenly.</div>
+            </div>
             <button id="distributeBtn" class="btn btn-sm btn-primary">Distribute Evenly</button>
           </div>
+          <div style="display:flex; gap:12px; flex-wrap:wrap; margin-bottom:10px; font-size:13px;">
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" class="dist-outcome-chk" value="Not Called" checked /> Not Called</label>
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" class="dist-outcome-chk" value="No Answer" checked /> No Answer</label>
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" class="dist-outcome-chk" value="Maybe" /> Maybe</label>
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" class="dist-outcome-chk" value="Busy/Outstation" /> Busy</label>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; padding-top:8px; border-top:1px solid var(--border);">
+            <span class="muted" style="font-size:12px;">Target Filter (optional):</span>
+            <select id="ruleBatchSelect" style="width:auto; padding:6px 8px;">
+              <option value="ALL">All Batches</option>
+              <option value="T2">T2</option>
+              <option value="S2">S2</option>
+              <option value="R2">R2</option>
+              <option value="Q2">Q2</option>
+              <option value="P2">P2</option>
+              <option value="U2">U2</option>
+              <option value="GSVM">GSVM (All)</option>
+              <option value="HBTU">HBTU</option>
+              <option value="General">General</option>
+            </select>
+            <select id="ruleGenderSelect" style="width:auto; padding:6px 8px;">
+              <option value="All">Boys + Girls</option>
+              <option value="Male">Boys only</option>
+              <option value="Female">Girls only</option>
+            </select>
+            <button id="addDistRuleBtn" class="btn btn-sm">+ Add Combo</button>
+          </div>
+          <div id="distRuleChips" style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;"></div>
         </div>
         <div id="distributeResultBox" class="hidden" style="margin-bottom:12px;"></div>
 
@@ -229,6 +333,55 @@
           <div id="importPreviewBox" class="hidden" style="margin-top:12px;"></div>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Unified 1-Screen Admin Edit Contact Modal -->
+  <div id="adminEditModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <div id="adminEditTitle" class="modal-title">Edit Contact</div>
+          <div id="adminEditSub" class="muted"></div>
+        </div>
+        <button id="closeAdminEditModal" class="btn btn-sm">Close</button>
+      </div>
+      <div style="margin-bottom:10px;">
+        <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Name</label>
+        <input type="text" id="adminEditName" />
+      </div>
+      <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px;">
+        <div>
+          <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Gender</label>
+          <select id="adminEditGender">
+            <option value="Male">Male</option>
+            <option value="Female">Female</option>
+            <option value="Unknown">Unknown</option>
+          </select>
+        </div>
+        <div>
+          <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Segment</label>
+          <input type="text" id="adminEditSegment" placeholder="GSVM or General" />
+        </div>
+      </div>
+      <div style="margin-bottom:10px;">
+        <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Batch / Para Tag</label>
+        <select id="adminEditBatch">
+          <option value="">None</option>
+          <option value="P2">P2</option>
+          <option value="Q2">Q2</option>
+          <option value="R2">R2</option>
+          <option value="S2">S2</option>
+          <option value="T2">T2</option>
+          <option value="U2">U2</option>
+          <option value="HBTU">HBTU</option>
+        </select>
+      </div>
+      <label class="checkbox-row" style="margin-bottom:12px;">
+        <input type="checkbox" id="adminEditPriority" />
+        <span>★ Mark as Priority</span>
+      </label>
+      <button id="saveAdminEditBtn" class="btn btn-primary btn-full">Save Contact</button>
     </div>
   </div>
 

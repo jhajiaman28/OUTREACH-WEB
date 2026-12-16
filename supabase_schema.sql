@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS contacts (
   phone TEXT NOT NULL UNIQUE,
   gender TEXT NOT NULL DEFAULT 'Unknown' CHECK (gender IN ('Male', 'Female', 'Unknown')),
   segment TEXT NOT NULL DEFAULT 'General',
+  batch TEXT NOT NULL DEFAULT '',
   is_priority BOOLEAN NOT NULL DEFAULT FALSE,
   is_archived BOOLEAN NOT NULL DEFAULT FALSE,
   last_caller_id INTEGER REFERENCES callers(id) ON DELETE SET NULL,

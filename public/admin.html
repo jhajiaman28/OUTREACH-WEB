@@ -213,6 +213,48 @@
     </div>
   </div>
 
+  <!-- Admin Override / Disregard Response Modal -->
+  <div id="adminLogModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <div id="adminLogTitle" class="modal-title">Manage Response</div>
+          <div id="adminLogSub" class="muted"></div>
+        </div>
+        <button id="closeAdminLogModal" class="btn btn-sm">Close</button>
+      </div>
+      <div style="margin-bottom:10px;">
+        <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Call Outcome</label>
+        <select id="adminLogOutcome">
+          <option value="Confirmed">Confirmed</option>
+          <option value="Maybe">Maybe</option>
+          <option value="Busy/Outstation">Busy / Outstation</option>
+          <option value="No Answer">No Answer</option>
+        </select>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="adminLogInt" />
+        <span>Interested in future events</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="adminLogNotInt" />
+        <span style="color:#991b1b;">Not Interested</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="adminLogRemove" />
+        <span style="color:#b91c1c;">Remove from group</span>
+      </label>
+      <div style="margin-bottom:12px;">
+        <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Note</label>
+        <textarea id="adminLogNote" placeholder="Optional note..."></textarea>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button id="saveAdminLogBtn" class="btn btn-primary" style="flex:1;">Save Override</button>
+        <button id="disregardAdminLogBtn" class="btn btn-danger">Disregard Latest</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
   <script src="/admin.js"></script>
 </body>

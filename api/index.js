@@ -77,7 +77,7 @@ async function hydrateContacts(client, contactIds, activeEventId) {
   const logsRes = await client.query(
     `SELECT l.id, l.contact_id, l.event_id, e.name AS event_name,
             l.caller_id, ca.name AS caller_name,
-            l.outcome, l.is_interested, l.remove_from_group,
+            l.outcome, l.is_interested, l.not_interested, l.remove_from_group,
             l.callback_time, l.callback_done, l.note, l.created_at
      FROM call_logs l
      LEFT JOIN events e ON e.id = l.event_id
@@ -219,7 +219,7 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
     const todayIST = getTodayIST();
     const activeEvent = await getActiveEvent(pool);
 
-    const [assignedRes, doneTodayRes, callbackRes, teamRes] = await Promise.all([
+    const [assignedRes, doneTodayRes, callbackRes, teamRes, teamCbRes] = await Promise.all([
       pool.query(
         `SELECT id FROM contacts
          WHERE assigned_caller_id = $1 AND assigned_date = $2 AND is_archived = FALSE
@@ -253,6 +253,7 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
                   'Pending' AS status,
                   NULL::text AS outcome,
                   FALSE AS is_interested,
+                  FALSE AS not_interested,
                   FALSE AS remove_from_group,
                   ''::text AS note,
                   c.updated_at AS sort_time
@@ -268,6 +269,7 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
                   'Done' AS status,
                   l.outcome,
                   l.is_interested,
+                  l.not_interested,
                   l.remove_from_group,
                   l.note,
                   l.created_at AS sort_time
@@ -279,6 +281,18 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
          ) t
          ORDER BY (t.status = 'Pending') DESC, t.sort_time DESC`,
         [todayIST]
+      ),
+      pool.query(
+        `SELECT ca.name AS caller_name, COUNT(DISTINCT l.contact_id)::int AS open_callbacks
+         FROM call_logs l
+         JOIN contacts c ON c.id = l.contact_id
+         JOIN callers ca ON ca.id = l.caller_id
+         WHERE l.event_id = $1
+           AND l.callback_time IS NOT NULL
+           AND l.callback_done = FALSE
+           AND c.is_archived = FALSE
+         GROUP BY ca.name`,
+        [activeEvent.id]
       ),
     ]);
 
@@ -300,6 +314,30 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
       pendingCallback: callbackMeta.get(c.id),
     }));
 
+    const teamRows = teamRes.rows || [];
+    const cbByCaller = new Map((teamCbRes.rows || []).map((r) => [r.caller_name, Number(r.open_callbacks || 0)]));
+    const callerMap = new Map();
+    for (const r of teamRows) {
+      if (!callerMap.has(r.caller_name)) {
+        callerMap.set(r.caller_name, { name: r.caller_name, done: 0, pending: 0, callbacks: cbByCaller.get(r.caller_name) || 0 });
+      }
+      const entry = callerMap.get(r.caller_name);
+      if (r.status === 'Done') entry.done += 1;
+      else entry.pending += 1;
+    }
+    for (const [name, cbCount] of cbByCaller.entries()) {
+      if (!callerMap.has(name)) {
+        callerMap.set(name, { name, done: 0, pending: 0, callbacks: cbCount });
+      }
+    }
+    const perCaller = [...callerMap.values()].sort((a, b) => (b.done + b.pending) - (a.done + a.pending));
+    const teamSummary = {
+      doneToday: teamRows.filter((r) => r.status === 'Done').length,
+      pendingToday: teamRows.filter((r) => r.status === 'Pending').length,
+      openCallbacks: [...cbByCaller.values()].reduce((acc, n) => acc + n, 0),
+      perCaller,
+    };
+
     res.json({
       activeEvent,
       todayIST,
@@ -307,7 +345,8 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
       todayCalls,
       doneToday,
       callbacks,
-      teamToday: teamRes.rows,
+      teamToday: teamRows,
+      teamSummary,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -360,7 +399,7 @@ async function pullContactsForCaller(pool, callerId, count) {
              SELECT 1 FROM call_logs lt
              WHERE lt.contact_id = c.id
                AND lt.event_id = $3
-               AND (lt.outcome = ANY($7::text[]) OR lt.remove_from_group = TRUE)
+               AND (lt.outcome = ANY($7::text[]) OR lt.remove_from_group = TRUE OR lt.not_interested = TRUE)
            )
            AND NOT EXISTS (
              SELECT 1 FROM call_logs ltoday
@@ -430,7 +469,7 @@ app.post('/api/caller/:callerId/pull', requireSiteOpen, async (req, res) => {
 // Log call outcome (Interested & Remove from group are mutually exclusive; Remove from group does NOT auto-archive)
 app.post('/api/caller/:callerId/log', requireSiteOpen, async (req, res) => {
   const callerId = Number(req.params.callerId);
-  const { contactId, outcome, isInterested, removeFromGroup, callbackTime, note } = req.body || {};
+  const { contactId, outcome, isInterested, notInterested, removeFromGroup, callbackTime, note } = req.body || {};
 
   if (!Number.isInteger(callerId) || !Number.isInteger(Number(contactId))) {
     return res.status(400).json({ error: 'Invalid callerId or contactId.' });
@@ -440,8 +479,9 @@ app.post('/api/caller/:callerId/log', requireSiteOpen, async (req, res) => {
   }
 
   const removeFlag = Boolean(removeFromGroup);
-  const finalOutcome = removeFlag ? 'Not Interested' : outcome;
-  const interestedFlag = (removeFlag || finalOutcome === 'Not Interested') ? false : Boolean(isInterested);
+  const notInterestedFlag = removeFlag || Boolean(notInterested) || outcome === 'Not Interested';
+  const finalOutcome = outcome;
+  const interestedFlag = notInterestedFlag ? false : Boolean(isInterested);
 
   const pool = getPool();
   const client = await pool.connect();
@@ -457,20 +497,21 @@ app.post('/api/caller/:callerId/log', requireSiteOpen, async (req, res) => {
     );
 
     const cleanCallback =
-      !removeFlag && callbackTime && String(callbackTime).trim()
+      !removeFlag && !notInterestedFlag && callbackTime && String(callbackTime).trim()
         ? String(callbackTime).trim()
         : null;
 
     await client.query(
       `INSERT INTO call_logs
-         (event_id, contact_id, caller_id, outcome, is_interested, remove_from_group, callback_time, callback_done, note)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+         (event_id, contact_id, caller_id, outcome, is_interested, not_interested, remove_from_group, callback_time, callback_done, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [
         activeEvent.id,
         Number(contactId),
         callerId,
         finalOutcome,
         interestedFlag,
+        notInterestedFlag,
         removeFlag,
         cleanCallback,
         !cleanCallback,
@@ -595,6 +636,96 @@ app.post('/api/caller/:callerId/transfer', requireSiteOpen, async (req, res) => 
   }
 });
 
+// Caller undoes their own latest response from today (puts contact back in Pending)
+app.post('/api/caller/:callerId/undo-log', requireSiteOpen, async (req, res) => {
+  const callerId = Number(req.params.callerId);
+  const contactId = Number(req.body?.contactId);
+  if (!Number.isInteger(callerId) || !Number.isInteger(contactId)) {
+    return res.status(400).json({ error: 'Invalid callerId or contactId.' });
+  }
+  const pool = getPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const todayIST = getTodayIST();
+    const delRes = await client.query(
+      `DELETE FROM call_logs
+       WHERE id = (
+         SELECT id FROM call_logs
+         WHERE contact_id = $1 AND caller_id = $2
+           AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = $3::date
+         ORDER BY created_at DESC
+         LIMIT 1
+       )
+       RETURNING id`,
+      [contactId, callerId, todayIST]
+    );
+    if (!delRes.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'No response logged by you today for this contact.' });
+    }
+    await client.query(
+      `UPDATE contacts
+       SET assigned_caller_id = $1, assigned_date = $2::date, updated_at = NOW()
+       WHERE id = $3`,
+      [callerId, todayIST, contactId]
+    );
+    await client.query('COMMIT');
+    res.json({ ok: true });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// Caller pulls a specific UNASSIGNED contact from Quick Lookup (never steals from another caller)
+app.post('/api/caller/:callerId/take-specific', requireSiteOpen, async (req, res) => {
+  try {
+    const callerId = Number(req.params.callerId);
+    const contactId = Number(req.body?.contactId);
+    if (!Number.isInteger(callerId) || !Number.isInteger(contactId)) {
+      return res.status(400).json({ error: 'Invalid parameters.' });
+    }
+    const pool = getPool();
+    const todayIST = getTodayIST();
+    const [callerRes, contactRes] = await Promise.all([
+      pool.query('SELECT id, name, segments, is_active FROM callers WHERE id = $1 AND is_active = TRUE', [callerId]),
+      pool.query(
+        `SELECT c.id, c.name, c.segment, c.is_archived, c.assigned_caller_id, c.assigned_date, ac.name AS assigned_name
+         FROM contacts c
+         LEFT JOIN callers ac ON ac.id = c.assigned_caller_id
+         WHERE c.id = $1`,
+        [contactId]
+      ),
+    ]);
+    const caller = callerRes.rows[0];
+    const contact = contactRes.rows[0];
+    if (!caller) return res.status(404).json({ error: 'Caller not found or inactive.' });
+    if (!contact || contact.is_archived) return res.status(404).json({ error: 'Contact not available.' });
+    if (contact.assigned_caller_id === callerId && String(contact.assigned_date || '').slice(0, 10) === todayIST) {
+      return res.json({ ok: true, alreadyYours: true });
+    }
+    const lowerSegs = (caller.segments || ['General']).map((s) => String(s).trim().toLowerCase());
+    const allowAny = lowerSegs.includes('any') || lowerSegs.includes('all') || lowerSegs.includes('*');
+    if (!allowAny && !lowerSegs.includes(String(contact.segment || 'General').trim().toLowerCase())) {
+      return res.status(403).json({ error: `You are not allowed to pull ${contact.segment} contacts.` });
+    }
+    const pulledFrom =
+      contact.assigned_caller_id && String(contact.assigned_date || '').slice(0, 10) === todayIST
+        ? contact.assigned_name || 'another caller'
+        : null;
+    await pool.query(
+      `UPDATE contacts SET assigned_caller_id = $1, assigned_date = $2::date, updated_at = NOW() WHERE id = $3`,
+      [callerId, todayIST, contactId]
+    );
+    res.json({ ok: true, pulledFrom });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ================= ADMIN ROUTES =================
 
 app.post('/api/admin/verify', requireAdmin, (_req, res) => {
@@ -643,7 +774,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
        LEFT JOIN callers lc ON lc.id = c.last_caller_id
        LEFT JOIN callers ac ON ac.id = c.assigned_caller_id AND c.assigned_date = $2::date
        LEFT JOIN LATERAL (
-         SELECT outcome, is_interested, remove_from_group, note, created_at, caller_id
+         SELECT outcome, is_interested, not_interested, remove_from_group, note, created_at, caller_id
          FROM call_logs
          WHERE contact_id = c.id AND event_id = $1
          ORDER BY created_at DESC
@@ -696,7 +827,8 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       if (showArchived !== 'true' && c.is_archived) return false;
       if (segment !== 'ALL' && c.segment.toLowerCase() !== String(segment).toLowerCase()) return false;
       if (outcome === 'NOT_CALLED' && c.event_outcome) return false;
-      if (outcome !== 'ALL' && outcome !== 'NOT_CALLED' && c.event_outcome !== outcome) return false;
+      if (outcome === 'Not Interested' && c.event_outcome !== 'Not Interested' && !c.event_not_interested) return false;
+      if (outcome !== 'ALL' && outcome !== 'NOT_CALLED' && outcome !== 'Not Interested' && c.event_outcome !== outcome) return false;
       if (interested === 'true' && !c.event_interested) return false;
       if (removeGroup === 'true' && !c.event_remove_group) return false;
       if (priority === 'true' && !c.is_priority) return false;
@@ -854,7 +986,7 @@ app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
            SELECT 1 FROM call_logs lt
            WHERE lt.contact_id = c.id
              AND lt.event_id = $1
-             AND (lt.outcome = ANY($3::text[]) OR lt.remove_from_group = TRUE)
+             AND (lt.outcome = ANY($3::text[]) OR lt.remove_from_group = TRUE OR lt.not_interested = TRUE)
          )
          AND NOT EXISTS (
            SELECT 1 FROM call_logs ltoday
@@ -1063,6 +1195,88 @@ app.post('/api/admin/contacts/bulk', requireAdmin, async (req, res) => {
   }
 });
 
+// Admin overrides or updates a contact's latest response for the selected/active event
+app.post('/api/admin/contacts/:id/override-log', requireAdmin, async (req, res) => {
+  try {
+    const contactId = Number(req.params.id);
+    if (!Number.isInteger(contactId)) return res.status(400).json({ error: 'Invalid contact ID.' });
+    const { eventId, outcome, isInterested, notInterested, removeFromGroup, note } = req.body || {};
+    if (!VALID_OUTCOMES.includes(outcome)) {
+      return res.status(400).json({ error: 'Select a valid outcome.' });
+    }
+    const pool = getPool();
+    const activeEvent = await getActiveEvent(pool);
+    const targetEventId = Number(eventId) || activeEvent.id;
+    const removeFlag = Boolean(removeFromGroup);
+    const notIntFlag = removeFlag || Boolean(notInterested) || outcome === 'Not Interested';
+    const intFlag = notIntFlag ? false : Boolean(isInterested);
+
+    const latestRes = await pool.query(
+      `SELECT id FROM call_logs WHERE contact_id = $1 AND event_id = $2 ORDER BY created_at DESC LIMIT 1`,
+      [contactId, targetEventId]
+    );
+    if (latestRes.rows.length) {
+      await pool.query(
+        `UPDATE call_logs
+         SET outcome = $1, is_interested = $2, not_interested = $3, remove_from_group = $4, note = $5
+         WHERE id = $6`,
+        [outcome, intFlag, notIntFlag, removeFlag, String(note || '').trim(), latestRes.rows[0].id]
+      );
+    } else {
+      await pool.query(
+        `INSERT INTO call_logs
+           (event_id, contact_id, caller_id, outcome, is_interested, not_interested, remove_from_group, callback_done, note)
+         VALUES ($1, $2, NULL, $3, $4, $5, $6, TRUE, $7)`,
+        [targetEventId, contactId, outcome, intFlag, notIntFlag, removeFlag, String(note || '').trim()]
+      );
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Admin disregards / deletes a contact's latest response for the selected/active event
+app.delete('/api/admin/contacts/:id/latest-log', requireAdmin, async (req, res) => {
+  try {
+    const contactId = Number(req.params.id);
+    if (!Number.isInteger(contactId)) return res.status(400).json({ error: 'Invalid contact ID.' });
+    const pool = getPool();
+    const activeEvent = await getActiveEvent(pool);
+    const targetEventId = Number(req.query.eventId) || activeEvent.id;
+    const delRes = await pool.query(
+      `DELETE FROM call_logs
+       WHERE id = (
+         SELECT id FROM call_logs
+         WHERE contact_id = $1 AND event_id = $2
+         ORDER BY created_at DESC
+         LIMIT 1
+       )
+       RETURNING id`,
+      [contactId, targetEventId]
+    );
+    res.json({ ok: true, deleted: delRes.rowCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/admin/events/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const name = String(req.body?.name || '').trim();
+    if (!Number.isInteger(id) || !name) {
+      return res.status(400).json({ error: 'Valid event ID and name are required.' });
+    }
+    const pool = getPool();
+    const upd = await pool.query('UPDATE events SET name = $1 WHERE id = $2 RETURNING *', [name, id]);
+    if (!upd.rows.length) return res.status(404).json({ error: 'Event not found.' });
+    res.json({ event: upd.rows[0] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/admin/events/start', requireAdmin, async (req, res) => {
   const name = String(req.body?.name || '').trim();
   if (!name) return res.status(400).json({ error: 'Please enter a new Event Name.' });
@@ -1195,7 +1409,7 @@ app.get('/api/admin/export', requireAdmin, async (req, res) => {
        FROM contacts c
        LEFT JOIN callers lc ON lc.id = c.last_caller_id
        LEFT JOIN LATERAL (
-         SELECT outcome, is_interested, remove_from_group, note
+         SELECT outcome, is_interested, not_interested, remove_from_group, note
          FROM call_logs
          WHERE contact_id = c.id AND event_id = $1
          ORDER BY created_at DESC
@@ -1207,7 +1421,7 @@ app.get('/api/admin/export', requireAdmin, async (req, res) => {
 
     const logsRes = await pool.query(
       `SELECT e.name AS event_name, c.name AS contact_name, c.phone, ca.name AS caller_name,
-              l.outcome, l.is_interested, l.remove_from_group, l.callback_time, l.note, l.created_at
+              l.outcome, l.is_interested, l.not_interested, l.remove_from_group, l.callback_time, l.note, l.created_at
        FROM call_logs l
        JOIN events e ON e.id = l.event_id
        JOIN contacts c ON c.id = l.contact_id
@@ -1343,7 +1557,7 @@ app.get('/api/admin/export', requireAdmin, async (req, res) => {
       });
       const longestText = Math.max(String(c.note || '').length, String(c.imported_history || '').length);
       row.height = longestText > 120 ? 44 : longestText > 55 ? 30 : 22;
-      const fillArgb = c.remove_from_group
+      const fillArgb = (c.remove_from_group || c.not_interested)
         ? 'FFFEE2E2'
         : (OUTCOME_COLORS[outcomeLabel] || 'FFFFFFFF');
       row.eachCell({ includeEmpty: true }, (cell, colNum) => {

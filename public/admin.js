@@ -148,24 +148,29 @@ function renderContacts() {
       if (c.is_priority) tags.push('<span class="badge badge-priority">★ Priority</span>');
       if (c.is_archived) tags.push('<span class="badge badge-red">Archived</span>');
       if (c.event_interested) tags.push('<span class="badge badge-green">Interested</span>');
+      if (c.event_not_interested || c.event_outcome === 'Not Interested') tags.push('<span class="badge badge-red">Not Int.</span>');
       if (c.event_remove_group) tags.push('<span class="badge badge-red">Remove Group</span>');
+      const segCls = String(c.segment || '').toLowerCase() === 'gsvm' ? 'badge badge-gsvm' : 'badge';
 
       return `
         <tr>
           <td><input type="checkbox" class="row-chk" value="${c.id}" /></td>
           <td>
             <strong>${escapeHtml(c.name)}</strong>
-            <button class="link-btn" style="font-size:11px; margin-left:6px;" onclick="editAdminContact(${c.id})">Edit</button><br />
+            <div class="admin-row-actions">
+              <button class="link-btn" style="font-size:11px;" onclick="editAdminContact(${c.id})">Edit</button>
+              <button class="link-btn" style="font-size:11px;" onclick="openAdminLogModal(${c.id})">Log</button>
+            </div>
             <span class="contact-phone">${escapeHtml(c.phone)}</span>
             <div style="margin-top:4px; display:flex; gap:4px; flex-wrap:wrap;">${tags.join('')}</div>
           </td>
-          <td>${escapeHtml(c.gender)}<br /><span class="badge">${escapeHtml(c.segment)}</span></td>
-          <td><strong>${escapeHtml(c.event_outcome || 'Not Called')}</strong></td>
+          <td>${escapeHtml(c.gender)}<br /><span class="${segCls}">${escapeHtml(c.segment)}</span></td>
+          <td class="admin-outcome-cell"><strong>${escapeHtml(c.event_outcome || 'Not Called')}</strong></td>
           <td style="font-size:12px;">
             ${c.assigned_caller_name ? `<span class="badge badge-blue">Today: ${escapeHtml(c.assigned_caller_name)}</span><br/>` : ''}
             ${c.last_caller_name ? `Last: ${escapeHtml(c.last_caller_name)}` : '<span class="muted">—</span>'}
           </td>
-          <td style="max-width:220px; font-size:12px;">${escapeHtml(c.event_note || c.imported_history || '')}</td>
+          <td style="max-width:220px; font-size:12px;"><div class="admin-note-clamp">${escapeHtml(c.event_note || c.imported_history || '')}</div></td>
         </tr>
       `;
     })
@@ -236,7 +241,10 @@ function renderEvents() {
           <strong>${escapeHtml(e.name)}</strong>
           ${e.is_active ? '<span class="badge badge-green" style="margin-left:6px;">Active</span>' : ''}
         </div>
-        <button class="btn btn-sm" onclick="viewEvent(${e.id})">View Results</button>
+        <div style="display:flex; gap:6px;">
+          <button class="btn btn-sm" onclick="renameEvent(${e.id}, '${escapeHtml(e.name).replace(/'/g, "\'")}')">Rename</button>
+          <button class="btn btn-sm" onclick="viewEvent(${e.id})">View Results</button>
+        </div>
       </div>`
     )
     .join('');
@@ -580,3 +588,19 @@ $('distributeBtn').addEventListener('click', async () => {
     btn.textContent = 'Distribute Evenly';
   }
 });
+
+
+window.renameEvent = async function (id, currentName) {
+  const next = prompt('Rename event:', currentName);
+  if (next === null || !next.trim() || next.trim() === currentName) return;
+  try {
+    await adminApi(`/api/admin/events/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name: next.trim() }),
+    });
+    showToast(`Event renamed to "${next.trim()}".`);
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+};

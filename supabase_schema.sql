@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS call_logs (
     outcome IN ('Confirmed', 'Maybe', 'Busy/Outstation', 'No Answer', 'Not Interested')
   ),
   is_interested BOOLEAN NOT NULL DEFAULT FALSE,
+  not_interested BOOLEAN NOT NULL DEFAULT FALSE,
   remove_from_group BOOLEAN NOT NULL DEFAULT FALSE,
   callback_time TEXT,
   callback_done BOOLEAN NOT NULL DEFAULT FALSE,

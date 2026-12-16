@@ -94,12 +94,16 @@
         <button type="button" class="outcome-btn" data-outcome="Maybe">Maybe</button>
         <button type="button" class="outcome-btn" data-outcome="Busy/Outstation">Busy / Outstation</button>
         <button type="button" class="outcome-btn" data-outcome="No Answer">No Answer</button>
-        <button type="button" class="outcome-btn" data-outcome="Not Interested" style="grid-column:span 2;">Not Interested</button>
       </div>
 
       <label class="checkbox-row">
         <input type="checkbox" id="chkInterested" />
         <span>Interested in future events</span>
+      </label>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="chkNotInterested" />
+        <span style="color:#991b1b;">Not Interested</span>
       </label>
 
       <label class="checkbox-row">
@@ -146,6 +150,17 @@
         </select>
       </div>
       <button id="saveEditContactBtn" class="btn btn-primary btn-full">Save Changes</button>
+    </div>
+  </div>
+
+  <!-- Card Action Sheet Modal -->
+  <div id="cardMenuBackdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div id="cardMenuTitle" class="modal-title">Contact Options</div>
+        <button id="closeCardMenu" class="btn btn-sm">Close</button>
+      </div>
+      <div id="cardMenuBody"></div>
     </div>
   </div>
 

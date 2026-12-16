@@ -92,19 +92,26 @@ body {
 
 .tabs {
   display: flex;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 14px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  padding-bottom: 2px;
 }
+.tabs::-webkit-scrollbar { display: none; }
 .tab-btn {
-  padding: 8px 14px;
+  padding: 7px 13px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--card);
   color: var(--text);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .tab-btn.active {
   background: var(--text);
@@ -352,3 +359,136 @@ th { background: #f9fafb; font-weight: 700; white-space: nowrap; }
 .muted { color: var(--muted); font-size: 13px; }
 .center-box { text-align: center; padding: 28px 14px; }
 .quiet-footer { text-align: center; margin-top: 24px; }
+
+/* v1.3 Polish: subtle GSVM badge, clean card menu, compact admin mobile table */
+.badge-gsvm {
+  background: #eef2ff;
+  color: #4338ca;
+  border: 1px solid #c7d2fe;
+}
+.badge-muted-red {
+  background: #fef2f2;
+  color: #991b1b;
+  border: 1px solid #fecaca;
+}
+.card-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.icon-menu-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: #f9fafb;
+  color: #374151;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.icon-menu-btn:hover { background: #f3f4f6; }
+.action-sheet-btn {
+  width: 100%;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-bottom: 8px;
+}
+.action-sheet-btn:hover { background: #f9fafb; }
+.action-sheet-btn.danger { color: var(--red); border-color: #fecaca; background: #fff5f5; }
+.admin-note-clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: 240px;
+  font-size: 12px;
+  color: #4b5563;
+}
+@media (max-width: 720px) {
+  .container-wide { padding: 10px 10px 56px; }
+  th, td { padding: 7px 6px; font-size: 12px; }
+  .admin-note-clamp { max-width: 150px; }
+  .contact-name { font-size: 15px; }
+}
+
+
+/* v1.3.1 Semantic Card Action Colors + Team Summary */
+.btn-call {
+  background: #2563eb;
+  color: #fff;
+  border-color: #2563eb;
+}
+.btn-call:hover { background: #1d4ed8; }
+.btn-whatsapp {
+  background: #16a34a;
+  color: #fff;
+  border-color: #16a34a;
+}
+.btn-whatsapp:hover { background: #15803d; }
+.btn-ink {
+  background: #0f172a;
+  color: #fff;
+  border-color: #0f172a;
+}
+.btn-ink:hover { background: #1e293b; }
+.btn-outline-blue {
+  background: #eff6ff;
+  color: #1d4ed8;
+  border-color: #bfdbfe;
+}
+.btn-outline-blue:hover { background: #dbeafe; }
+
+.team-summary-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  margin-bottom: 12px;
+}
+.team-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.team-kpi {
+  border-radius: 10px;
+  padding: 8px 6px;
+  text-align: center;
+  border: 1px solid var(--border);
+  background: #f8fafc;
+}
+.team-kpi-num { font-size: 18px; font-weight: 800; line-height: 1.1; }
+.team-kpi-lbl { font-size: 11px; color: var(--muted); font-weight: 600; margin-top: 2px; }
+.team-kpi.kpi-done { background: #f0fdf4; border-color: #bbf7d0; }
+.team-kpi.kpi-done .team-kpi-num { color: #15803d; }
+.team-kpi.kpi-pend { background: #eff6ff; border-color: #bfdbfe; }
+.team-kpi.kpi-pend .team-kpi-num { color: #1d4ed8; }
+.team-kpi.kpi-cb { background: #fef2f2; border-color: #fecaca; }
+.team-kpi.kpi-cb .team-kpi-num { color: #b91c1c; }
+.team-caller-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.team-caller-chip {
+  font-size: 11px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px 8px;
+  color: var(--text);
+}

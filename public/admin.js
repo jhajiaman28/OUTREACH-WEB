@@ -210,8 +210,14 @@ function renderCallers() {
         <td>${escapeHtml(c.gender)}</td>
         <td>${escapeHtml((c.segments || []).join(', '))}</td>
         <td><strong>${c.done_today}</strong> done / <strong>${c.pending_today}</strong> pending</td>
-        <td style="display:flex; gap:6px; flex-wrap:wrap;">
-          ${c.pending_today > 0 ? `<button class="btn btn-sm" onclick="releaseCaller(${c.id})">Release Pending (${c.pending_today})</button>` : ''}
+        <td style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+          ${
+            c.is_active
+              ? `<input type="number" id="assignQty_${c.id}" min="1" max="100" value="10" style="width:58px; padding:4px 6px; text-align:center;" />
+                 <button class="btn btn-sm btn-primary" onclick="autoAssignCaller(${c.id}, '${escapeHtml(c.name)}')">+ Assign</button>`
+              : ''
+          }
+          ${c.pending_today > 0 ? `<button class="btn btn-sm" onclick="releaseCaller(${c.id})">Release (${c.pending_today})</button>` : ''}
           <button class="btn btn-sm" onclick="toggleCallerActive(${c.id}, ${!c.is_active})">${c.is_active ? 'Deactivate' : 'Activate'}</button>
         </td>
       </tr>`
@@ -448,19 +454,34 @@ $('previewImportBtn').addEventListener('click', async () => {
 
 $('commitImportBtn').addEventListener('click', async () => {
   if (!lastImportPayload) return;
+  const btn = $('commitImportBtn');
+  btn.disabled = true;
+  btn.textContent = 'Importing contacts...';
   try {
     const res = await adminApi('/api/admin/import/commit', {
       method: 'POST',
       body: JSON.stringify(lastImportPayload),
     });
     showToast(`Imported ${res.inserted} new contact(s).`);
-    $('importPreviewBox').classList.add('hidden');
-    $('commitImportBtn').classList.add('hidden');
+    $('importPreviewBox').classList.remove('hidden');
+    $('importPreviewBox').innerHTML = `
+      <div class="history-box" style="border-left:4px solid #15803d; background:#f0fdf4;">
+        <strong style="color:#15803d;">✓ Import Complete!</strong>
+        <div style="margin-top:6px; font-size:13px;">
+          Added <strong>${res.inserted}</strong> new contact(s) • Duplicates skipped: <strong>${res.duplicatesSkipped || 0}</strong>
+        </div>
+      </div>
+    `;
+    btn.classList.add('hidden');
     $('importText').value = '';
     $('importFile').value = '';
+    lastImportPayload = null;
     await loadDashboard();
   } catch (err) {
     showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Commit Import';
   }
 });
 
@@ -485,3 +506,24 @@ $('pauseSiteBtn').addEventListener('click', async () => {
     showToast(err.message);
   }
 });
+
+window.autoAssignCaller = async function (id, name) {
+  const input = document.getElementById(`assignQty_${id}`);
+  const raw = Number(input?.value);
+  const count = Math.min(Math.max(Number.isFinite(raw) ? Math.floor(raw) : 10, 1), 100);
+  if (input) input.value = String(count);
+  try {
+    const res = await adminApi(`/api/admin/callers/${id}/assign-auto`, {
+      method: 'POST',
+      body: JSON.stringify({ count }),
+    });
+    if (res.assignedCount === 0) {
+      showToast(`No eligible contacts available for ${name}.`);
+    } else {
+      showToast(`Assigned ${res.assignedCount} contact(s) to ${name}.`);
+    }
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+};

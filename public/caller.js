@@ -139,7 +139,7 @@ function renderTabs() {
   $('tabDone').classList.toggle('active', activeTab === 'done');
   $('tabCallbacks').classList.toggle('active', activeTab === 'callbacks');
   $('tabTeam').classList.toggle('active', activeTab === 'team');
-  $('pullBtn').classList.toggle('hidden', activeTab !== 'pending');
+  $('pullRow').classList.toggle('hidden', activeTab !== 'pending');
   $('teamFilterWrap').classList.toggle('hidden', activeTab !== 'team');
   $('returnFooter').classList.toggle('hidden', activeTab !== 'pending' || queueData.todayCalls.length === 0);
 }
@@ -410,13 +410,16 @@ $('teamCallerFilter').addEventListener('change', renderCards);
 
 $('pullBtn').addEventListener('click', async () => {
   if (!activeCallerId) return;
+  const rawCount = Number($('pullCountInput').value);
+  const count = Math.min(Math.max(Number.isFinite(rawCount) ? Math.floor(rawCount) : 5, 1), 20);
+  $('pullCountInput').value = String(count);
   const btn = $('pullBtn');
   btn.disabled = true;
-  btn.textContent = 'Pulling contacts...';
+  btn.textContent = `Pulling ${count}...`;
   try {
     const res = await api(`/api/caller/${activeCallerId}/pull`, {
       method: 'POST',
-      body: JSON.stringify({ count: 5 }),
+      body: JSON.stringify({ count }),
     });
     if (res.pulledCount === 0) {
       showToast('No more eligible contacts available right now.');
@@ -429,7 +432,7 @@ $('pullBtn').addEventListener('click', async () => {
     showToast(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = '+ Take 5 Contacts';
+    btn.textContent = '+ Take Contacts';
   }
 });
 

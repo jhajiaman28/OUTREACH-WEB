@@ -56,9 +56,12 @@
         <select id="teamCallerFilter"></select>
       </div>
 
-      <button id="pullBtn" class="btn btn-primary btn-full" style="margin-bottom:14px;">
-        + Take 5 Contacts
-      </button>
+      <div id="pullRow" style="display:flex; gap:8px; align-items:center; margin-bottom:14px;">
+        <input type="number" id="pullCountInput" min="1" max="20" value="5" style="width:72px; text-align:center; font-weight:700;" aria-label="Number of contacts to take" />
+        <button id="pullBtn" class="btn btn-primary" style="flex:1;">
+          + Take Contacts
+        </button>
+      </div>
 
       <div id="cardsList"></div>
 

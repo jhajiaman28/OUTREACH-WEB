@@ -316,13 +316,7 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
   }
 });
 
-// Atomic pull ("Take 5 Contacts") with strict Gender Priority Order + Segment + Same-Caller logic
-app.post('/api/caller/:callerId/pull', requireSiteOpen, async (req, res) => {
-  const callerId = Number(req.params.callerId);
-  const count = Math.min(Math.max(Number(req.body?.count) || 5, 1), 15);
-  if (!Number.isInteger(callerId)) return res.status(400).json({ error: 'Invalid caller ID.' });
-
-  const pool = getPool();
+async function pullContactsForCaller(pool, callerId, count) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -337,7 +331,7 @@ app.post('/api/caller/:callerId/pull', requireSiteOpen, async (req, res) => {
     const caller = callerRes.rows[0];
     if (!caller || !caller.is_active) {
       await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Caller not found or inactive.' });
+      return { errorStatus: 404, error: 'Caller not found or inactive.' };
     }
 
     const lowerSegments = (caller.segments || ['General']).map((s) => String(s).trim().toLowerCase());
@@ -411,12 +405,27 @@ app.post('/api/caller/:callerId/pull', requireSiteOpen, async (req, res) => {
     await client.query('UPDATE callers SET last_active_at = NOW() WHERE id = $1', [caller.id]);
     await client.query('COMMIT');
 
-    res.json({ pulledCount: pickRes.rows.length, pulledIds: pickRes.rows.map((r) => r.id) });
+    return { pulledCount: pickRes.rows.length, pulledIds: pickRes.rows.map((r) => r.id) };
   } catch (err) {
     await client.query('ROLLBACK');
-    res.status(500).json({ error: err.message });
+    throw err;
   } finally {
     client.release();
+  }
+}
+
+// Atomic pull ("Take N Contacts", 1..20) with strict Gender Priority Order + Segment + Same-Caller logic
+app.post('/api/caller/:callerId/pull', requireSiteOpen, async (req, res) => {
+  const callerId = Number(req.params.callerId);
+  const count = Math.min(Math.max(Number(req.body?.count) || 5, 1), 20);
+  if (!Number.isInteger(callerId)) return res.status(400).json({ error: 'Invalid caller ID.' });
+
+  try {
+    const result = await pullContactsForCaller(getPool(), callerId, count);
+    if (result.errorStatus) return res.status(result.errorStatus).json({ error: result.error });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -717,6 +726,19 @@ app.put('/api/admin/callers/:id', requireAdmin, async (req, res) => {
   }
 });
 
+app.post('/api/admin/callers/:id/assign-auto', requireAdmin, async (req, res) => {
+  const id = Number(req.params.id);
+  const count = Math.min(Math.max(Number(req.body?.count) || 10, 1), 100);
+  if (!Number.isInteger(id)) return res.status(400).json({ error: 'Invalid caller ID.' });
+  try {
+    const result = await pullContactsForCaller(getPool(), id, count);
+    if (result.errorStatus) return res.status(result.errorStatus).json({ error: result.error });
+    res.json({ ok: true, assignedCount: result.pulledCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/admin/callers/:id/release', requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
@@ -880,16 +902,19 @@ app.post('/api/admin/import/commit', requireAdmin, async (req, res) => {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      let inserted = 0;
-      for (const r of preview.validRows) {
-        const ins = await client.query(
-          `INSERT INTO contacts (name, phone, gender, segment, imported_history)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (phone) DO NOTHING`,
-          [r.name, r.phone, r.gender, r.segment, r.importedHistory]
-        );
-        inserted += ins.rowCount;
-      }
+      const names = preview.validRows.map((r) => r.name);
+      const phones = preview.validRows.map((r) => r.phone);
+      const genders = preview.validRows.map((r) => r.gender);
+      const segments = preview.validRows.map((r) => r.segment);
+      const histories = preview.validRows.map((r) => r.importedHistory);
+
+      const ins = await client.query(
+        `INSERT INTO contacts (name, phone, gender, segment, imported_history)
+         SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+         ON CONFLICT (phone) DO NOTHING`,
+        [names, phones, genders, segments, histories]
+      );
+      const inserted = ins.rowCount;
       await client.query('COMMIT');
       res.json({
         ok: true,

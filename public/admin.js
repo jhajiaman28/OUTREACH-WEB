@@ -1,0 +1,436 @@
+const PIN_KEY = 'outreach_admin_pin';
+let adminPin = localStorage.getItem(PIN_KEY) || '';
+let dashboard = null;
+let lastImportPayload = null;
+
+const $ = (id) => document.getElementById(id);
+
+function showToast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(showToast._timer);
+  showToast._timer = setTimeout(() => t.classList.add('hidden'), 2800);
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function adminApi(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: {
+      'Content-Type': 'application/json',
+      'x-admin-pin': adminPin,
+      ...(opts.headers || {}),
+    },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    localStorage.removeItem(PIN_KEY);
+    adminPin = '';
+    $('adminMain').classList.add('hidden');
+    $('pinGate').classList.remove('hidden');
+    $('lockBtn').classList.add('hidden');
+    throw new Error('Invalid Admin PIN.');
+  }
+  if (!res.ok) throw new Error(data.error || 'Request failed');
+  return data;
+}
+
+async function unlock(pin) {
+  adminPin = String(pin || '').trim();
+  if (!adminPin) return showToast('Enter your Admin PIN.');
+  try {
+    await adminApi('/api/admin/verify', { method: 'POST' });
+    localStorage.setItem(PIN_KEY, adminPin);
+    $('pinGate').classList.add('hidden');
+    $('adminMain').classList.remove('hidden');
+    $('lockBtn').classList.remove('hidden');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function loadDashboard() {
+  try {
+    const params = new URLSearchParams();
+    if ($('filterEvent').value) params.set('eventId', $('filterEvent').value);
+    params.set('outcome', $('filterOutcome').value);
+    params.set('segment', $('filterSegment').value);
+    params.set('interested', String($('fInterested').checked));
+    params.set('removeGroup', String($('fRemove').checked));
+    params.set('priority', String($('fPriority').checked));
+    params.set('showArchived', String($('fArchived').checked));
+    params.set('search', $('filterSearch').value.trim());
+
+    dashboard = await adminApi(`/api/admin/dashboard?${params.toString()}`);
+    $('adminEventBadge').textContent = dashboard.activeEvent?.name || 'Active';
+
+    // Populate events selector
+    const evSel = $('filterEvent');
+    const prevEv = evSel.value || String(dashboard.selectedEventId);
+    evSel.innerHTML = dashboard.events
+      .map((e) => `<option value="${e.id}">${escapeHtml(e.name)}${e.is_active ? ' (Active)' : ''}</option>`)
+      .join('');
+    evSel.value = prevEv;
+
+    // Populate segment selector
+    const segSel = $('filterSegment');
+    const prevSeg = segSel.value || 'ALL';
+    segSel.innerHTML =
+      '<option value="ALL">All Segments</option>' +
+      dashboard.segments.map((s) => `<option value="${escapeHtml(s)}">${escapeHtml(s)}</option>`).join('');
+    segSel.value = prevSeg;
+
+    // Bulk assign caller dropdown
+    $('bulkCallerSelect').innerHTML =
+      '<option value="">Assign to caller...</option>' +
+      dashboard.callers
+        .filter((c) => c.is_active)
+        .map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`)
+        .join('');
+
+    renderStats();
+    renderContacts();
+    renderCallers();
+    renderEvents();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function renderStats() {
+  const s = dashboard.stats;
+  const items = [
+    ['Not Called', s.notCalled],
+    ['Confirmed', s.Confirmed],
+    ['Maybe', s.Maybe],
+    ['Busy', s['Busy/Outstation']],
+    ['No Answer', s['No Answer']],
+    ['Not Interested', s['Not Interested']],
+    ['Interested Tag', s.interestedTag],
+    ['Remove Group', s.removeGroupTag],
+  ];
+  $('statsGrid').innerHTML = items
+    .map(
+      ([label, val]) => `
+      <div class="stat-card">
+        <div class="stat-num">${val}</div>
+        <div class="stat-label">${label}</div>
+      </div>`
+    )
+    .join('');
+}
+
+function renderContacts() {
+  $('selectAllChk').checked = false;
+  const rows = dashboard.contacts || [];
+  if (!rows.length) {
+    $('contactsTbody').innerHTML = '<tr><td colspan="6" class="center-box muted">No contacts match these filters.</td></tr>';
+    return;
+  }
+  $('contactsTbody').innerHTML = rows
+    .map((c) => {
+      const tags = [];
+      if (c.is_priority) tags.push('<span class="badge badge-priority">★ Priority</span>');
+      if (c.is_archived) tags.push('<span class="badge badge-red">Archived</span>');
+      if (c.event_interested) tags.push('<span class="badge badge-green">Interested</span>');
+      if (c.event_remove_group) tags.push('<span class="badge badge-red">Remove Group</span>');
+
+      return `
+        <tr>
+          <td><input type="checkbox" class="row-chk" value="${c.id}" /></td>
+          <td>
+            <strong>${escapeHtml(c.name)}</strong><br />
+            <span class="contact-phone">${escapeHtml(c.phone)}</span>
+            <div style="margin-top:4px; display:flex; gap:4px; flex-wrap:wrap;">${tags.join('')}</div>
+          </td>
+          <td>${escapeHtml(c.gender)}<br /><span class="badge">${escapeHtml(c.segment)}</span></td>
+          <td><strong>${escapeHtml(c.event_outcome || 'Not Called')}</strong></td>
+          <td style="font-size:12px;">
+            ${c.assigned_caller_name ? `<span class="badge badge-blue">Today: ${escapeHtml(c.assigned_caller_name)}</span><br/>` : ''}
+            ${c.last_caller_name ? `Last: ${escapeHtml(c.last_caller_name)}` : '<span class="muted">—</span>'}
+          </td>
+          <td style="max-width:220px; font-size:12px;">${escapeHtml(c.event_note || c.imported_history || '')}</td>
+        </tr>
+      `;
+    })
+    .join('');
+}
+
+function renderCallers() {
+  const btn = $('urgentToggleBtn');
+  btn.textContent = dashboard.urgentMode ? 'ON (Urgent)' : 'OFF (Normal)';
+  btn.className = dashboard.urgentMode ? 'btn btn-sm btn-danger' : 'btn btn-sm';
+
+  $('callersTbody').innerHTML = (dashboard.callers || [])
+    .map(
+      (c) => `
+      <tr>
+        <td><strong>${escapeHtml(c.name)}</strong> ${c.is_active ? '' : '<span class="badge badge-red">Inactive</span>'}</td>
+        <td>${escapeHtml(c.gender)}</td>
+        <td>${escapeHtml((c.segments || []).join(', '))}</td>
+        <td><strong>${c.done_today}</strong> done / <strong>${c.pending_today}</strong> pending</td>
+        <td style="display:flex; gap:6px; flex-wrap:wrap;">
+          ${c.pending_today > 0 ? `<button class="btn btn-sm" onclick="releaseCaller(${c.id})">Release Pending (${c.pending_today})</button>` : ''}
+          <button class="btn btn-sm" onclick="toggleCallerActive(${c.id}, ${!c.is_active})">${c.is_active ? 'Deactivate' : 'Activate'}</button>
+        </td>
+      </tr>`
+    )
+    .join('');
+}
+
+function renderEvents() {
+  $('eventsList').innerHTML = (dashboard.events || [])
+    .map(
+      (e) => `
+      <div style="display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid var(--border);">
+        <div>
+          <strong>${escapeHtml(e.name)}</strong>
+          ${e.is_active ? '<span class="badge badge-green" style="margin-left:6px;">Active</span>' : ''}
+        </div>
+        <button class="btn btn-sm" onclick="viewEvent(${e.id})">View Results</button>
+      </div>`
+    )
+    .join('');
+}
+
+window.viewEvent = function (id) {
+  $('filterEvent').value = String(id);
+  switchTab('contacts');
+  loadDashboard();
+};
+
+window.releaseCaller = async function (id) {
+  try {
+    const res = await adminApi(`/api/admin/callers/${id}/release`, { method: 'POST' });
+    showToast(`Released ${res.releasedCount} pending contact(s).`);
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+window.toggleCallerActive = async function (id, nextState) {
+  try {
+    await adminApi(`/api/admin/callers/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify({ is_active: nextState }),
+    });
+    showToast(nextState ? 'Caller activated.' : 'Caller deactivated.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+};
+
+function getSelectedIds() {
+  return Array.from(document.querySelectorAll('.row-chk:checked')).map((el) => Number(el.value));
+}
+
+async function runBulk(action, extra = {}) {
+  const contactIds = getSelectedIds();
+  if (!contactIds.length) return showToast('Select at least one contact first.');
+  try {
+    const res = await adminApi('/api/admin/contacts/bulk', {
+      method: 'POST',
+      body: JSON.stringify({ contactIds, action, ...extra }),
+    });
+    showToast(`Updated ${res.affected} contact(s).`);
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function switchTab(tabName) {
+  document.querySelectorAll('#adminMain .tab-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.tab === tabName);
+  });
+  ['contacts', 'callers', 'events', 'io'].forEach((t) => {
+    $(`panel_${t}`).classList.toggle('hidden', t !== tabName);
+  });
+}
+
+document.querySelectorAll('#adminMain .tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+$('unlockBtn').addEventListener('click', () => unlock($('pinInput').value));
+$('pinInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') unlock($('pinInput').value); });
+$('lockBtn').addEventListener('click', () => {
+  localStorage.removeItem(PIN_KEY);
+  location.reload();
+});
+
+$('applyFiltersBtn').addEventListener('click', loadDashboard);
+$('filterEvent').addEventListener('change', loadDashboard);
+$('selectAllChk').addEventListener('change', (e) => {
+  document.querySelectorAll('.row-chk').forEach((c) => { c.checked = e.target.checked; });
+});
+
+$('bulkPriorityBtn').addEventListener('click', () => runBulk('mark_priority'));
+$('bulkUnpriorityBtn').addEventListener('click', () => runBulk('unmark_priority'));
+$('bulkArchiveBtn').addEventListener('click', () => {
+  if (confirm('Archive selected contacts? They will be hidden from future events.')) runBulk('archive');
+});
+$('bulkAssignBtn').addEventListener('click', () => {
+  const callerId = $('bulkCallerSelect').value;
+  if (!callerId) return showToast('Choose a caller from the dropdown.');
+  runBulk('assign_caller', { callerId });
+});
+
+$('addContactBtn').addEventListener('click', async () => {
+  try {
+    await adminApi('/api/admin/contacts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('newCName').value,
+        phone: $('newCPhone').value,
+        gender: $('newCGender').value,
+        segment: $('newCSegment').value,
+      }),
+    });
+    $('newCName').value = '';
+    $('newCPhone').value = '';
+    showToast('Contact added.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('urgentToggleBtn').addEventListener('click', async () => {
+  try {
+    await adminApi('/api/admin/settings/urgent-mode', {
+      method: 'POST',
+      body: JSON.stringify({ enabled: !dashboard.urgentMode }),
+    });
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('addCallerBtn').addEventListener('click', async () => {
+  try {
+    await adminApi('/api/admin/callers', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: $('newCallerName').value,
+        gender: $('newCallerGender').value,
+        segments: $('newCallerSegments').value,
+      }),
+    });
+    $('newCallerName').value = '';
+    showToast('Caller added.');
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('startEventBtn').addEventListener('click', async () => {
+  const name = $('newEventName').value.trim();
+  if (!name) return showToast('Enter a new Event Name first.');
+  const confirmedCount = dashboard?.stats?.Confirmed || 0;
+  const ok = confirm(
+    `Start "${name}"?\n\nCurrent event has ${confirmedCount} Confirmed contact(s) — they will stay saved under Past Events. All non-archived contacts will reset to Not Called for the new event.`
+  );
+  if (!ok) return;
+  try {
+    await adminApi('/api/admin/events/start', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    $('newEventName').value = '';
+    $('filterEvent').value = '';
+    showToast(`Started new event: ${name}`);
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('exportBtn').addEventListener('click', () => {
+  const evId = $('filterEvent').value || dashboard?.selectedEventId || '';
+  window.location.href = `/api/admin/export?eventId=${encodeURIComponent(evId)}&pin=${encodeURIComponent(adminPin)}`;
+});
+
+async function buildImportPayload() {
+  const file = $('importFile').files[0];
+  if (file) {
+    if (file.name.toLowerCase().endsWith('.xlsx')) {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return { xlsxBase64: btoa(bin) };
+    }
+    const text = await file.text();
+    return { text };
+  }
+  return { text: $('importText').value };
+}
+
+$('previewImportBtn').addEventListener('click', async () => {
+  try {
+    lastImportPayload = await buildImportPayload();
+    const p = await adminApi('/api/admin/import/preview', {
+      method: 'POST',
+      body: JSON.stringify(lastImportPayload),
+    });
+    $('importPreviewBox').classList.remove('hidden');
+    $('importPreviewBox').innerHTML = `
+      <div class="history-box">
+        <strong>Import Preview (${p.totalRows} rows found)</strong>
+        <div style="margin-top:6px; display:flex; gap:8px; flex-wrap:wrap;">
+          <span class="badge badge-green">Ready to import: ${p.validCount}</span>
+          <span class="badge">Duplicates skipped: ${p.duplicatesSkipped}</span>
+          <span class="badge badge-priority">Missing gender (Unknown): ${p.missingGender}</span>
+          <span class="badge badge-red">Invalid phones skipped: ${p.invalidPhones}</span>
+        </div>
+        ${
+          p.sampleValid.length
+            ? `<div style="margin-top:8px; font-size:12px;">
+                <strong>First ${p.sampleValid.length} valid rows:</strong><br/>
+                ${p.sampleValid.map((r) => `${escapeHtml(r.name)} • ${r.phone} • ${r.gender} • ${escapeHtml(r.segment)}`).join('<br/>')}
+               </div>`
+            : ''
+        }
+      </div>
+    `;
+    $('commitImportBtn').classList.toggle('hidden', p.validCount === 0);
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+$('commitImportBtn').addEventListener('click', async () => {
+  if (!lastImportPayload) return;
+  try {
+    const res = await adminApi('/api/admin/import/commit', {
+      method: 'POST',
+      body: JSON.stringify(lastImportPayload),
+    });
+    showToast(`Imported ${res.inserted} new contact(s).`);
+    $('importPreviewBox').classList.add('hidden');
+    $('commitImportBtn').classList.add('hidden');
+    $('importText').value = '';
+    $('importFile').value = '';
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+if (adminPin) {
+  unlock(adminPin);
+}

@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Outreach Calls</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <div class="brand">
+        <span>Outreach Calls</span>
+        <span id="eventBadge" class="event-pill">Loading...</span>
+      </div>
+      <div id="callerPill" class="caller-pill hidden">
+        <strong id="callerNameLabel"></strong>
+        <button id="switchCallerBtn" class="link-btn">Switch</button>
+      </div>
+    </div>
+
+    <!-- First-visit Name Picker -->
+    <div id="pickerSection" class="card hidden">
+      <h3 style="margin:0 0 6px;">Select Your Name</h3>
+      <p class="muted" style="margin:0 0 12px;">Your phone remembers your choice automatically.</p>
+      <select id="callerSelect" style="margin-bottom:12px;"></select>
+      <button id="confirmCallerBtn" class="btn btn-primary btn-full">Continue</button>
+    </div>
+
+    <!-- Main Caller Workspace -->
+    <div id="workspaceSection" class="hidden">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:12px; flex-wrap:wrap;">
+        <div class="tabs" style="margin-bottom:0;">
+          <button id="tabToday" class="tab-btn active">Today's Calls (<span id="todayCount">0</span>)</button>
+          <button id="tabCallbacks" class="tab-btn callback-tab hidden">Callbacks (<span id="cbCount">0</span>)</button>
+        </div>
+        <span class="muted">Done today: <strong id="doneTodayCount">0</strong></span>
+      </div>
+
+      <button id="pullBtn" class="btn btn-primary btn-full" style="margin-bottom:14px;">
+        + Take 5 Contacts
+      </button>
+
+      <div id="cardsList"></div>
+
+      <div id="returnFooter" class="quiet-footer hidden">
+        <button id="returnRemainingBtn" class="link-btn" style="color:#6b7280;">
+          Can't finish today? Return remaining calls
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Log Call Modal -->
+  <div id="logModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div>
+          <div id="logContactName" class="modal-title"></div>
+          <div id="logContactPhone" class="contact-phone"></div>
+        </div>
+        <button id="closeLogModal" class="btn btn-sm">Close</button>
+      </div>
+
+      <div style="font-size:13px; font-weight:600; color:#374151;">Call Outcome</div>
+      <div id="outcomeGrid" class="outcome-grid">
+        <button type="button" class="outcome-btn" data-outcome="Confirmed">Confirmed</button>
+        <button type="button" class="outcome-btn" data-outcome="Maybe">Maybe</button>
+        <button type="button" class="outcome-btn" data-outcome="Busy/Outstation">Busy / Outstation</button>
+        <button type="button" class="outcome-btn" data-outcome="No Answer">No Answer</button>
+        <button type="button" class="outcome-btn" data-outcome="Not Interested" style="grid-column:span 2;">Not Interested</button>
+      </div>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="chkInterested" />
+        <span>Interested in future events</span>
+      </label>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="chkRemoveGroup" />
+        <span style="color:#b91c1c;">Remove from group &amp; archive</span>
+      </label>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="chkCallback" />
+        <span>Call back later today</span>
+      </label>
+
+      <div id="callbackTimeWrap" class="hidden" style="margin-bottom:12px;">
+        <label style="display:block; font-size:12px; color:#6b7280; margin-bottom:4px;">Optional callback time</label>
+        <input type="time" id="callbackTimeInput" />
+      </div>
+
+      <div style="margin-bottom:14px;">
+        <label style="display:block; font-size:13px; font-weight:600; margin-bottom:4px;">Note (optional)</label>
+        <textarea id="logNoteInput" placeholder="Write any helpful context..."></textarea>
+      </div>
+
+      <button id="saveLogBtn" class="btn btn-green btn-full">Save Call Log</button>
+    </div>
+  </div>
+
+  <!-- Full History Modal -->
+  <div id="historyModalBackdrop" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-header">
+        <div id="historyModalTitle" class="modal-title">Call History</div>
+        <button id="closeHistoryModal" class="btn btn-sm">Close</button>
+      </div>
+      <div id="historyModalBody"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/caller.js"></script>
+</body>
+</html>

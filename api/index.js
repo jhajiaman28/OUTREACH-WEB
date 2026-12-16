@@ -1,0 +1,885 @@
+const express = require('express');
+const ExcelJS = require('exceljs');
+const { getPool } = require('../lib/db');
+const {
+  VALID_OUTCOMES,
+  TERMINAL_OUTCOMES,
+  getTodayIST,
+  normalizePhone,
+  normalizeGender,
+  normalizeSegment,
+  parseSegmentsInput,
+  buildImportPreview,
+  parsePastedContacts,
+} = require('../lib/helpers');
+
+const app = express();
+app.use(express.json({ limit: '6mb' }));
+
+function requireAdmin(req, res, next) {
+  const configuredPin = String(process.env.ADMIN_PIN || '').trim();
+  if (!configuredPin) {
+    return res.status(500).json({ error: 'ADMIN_PIN is not configured on the server.' });
+  }
+  const suppliedPin = String(req.headers['x-admin-pin'] || req.query.pin || '').trim();
+  if (!suppliedPin || suppliedPin !== configuredPin) {
+    return res.status(401).json({ error: 'Invalid Admin PIN.' });
+  }
+  return next();
+}
+
+async function getActiveEvent(client) {
+  const res = await client.query(
+    'SELECT id, name, is_active, created_at FROM events WHERE is_active = TRUE ORDER BY id DESC LIMIT 1'
+  );
+  if (res.rows.length) return res.rows[0];
+  const created = await client.query(
+    "INSERT INTO events (name, is_active) VALUES ('Default Event', TRUE) RETURNING id, name, is_active, created_at"
+  );
+  return created.rows[0];
+}
+
+async function getUrgentMode(client) {
+  const res = await client.query("SELECT value FROM settings WHERE key = 'urgent_mode'");
+  return res.rows[0]?.value === 'true';
+}
+
+async function hydrateContacts(client, contactIds, activeEventId) {
+  if (!contactIds.length) return [];
+
+  const contactsRes = await client.query(
+    `SELECT c.id, c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
+            c.imported_history, c.last_caller_id, lc.name AS last_caller_name,
+            c.assigned_caller_id, c.assigned_date
+     FROM contacts c
+     LEFT JOIN callers lc ON lc.id = c.last_caller_id
+     WHERE c.id = ANY($1::int[])`,
+    [contactIds]
+  );
+
+  const logsRes = await client.query(
+    `SELECT l.id, l.contact_id, l.event_id, e.name AS event_name,
+            l.caller_id, ca.name AS caller_name,
+            l.outcome, l.is_interested, l.remove_from_group,
+            l.callback_time, l.callback_done, l.note, l.created_at
+     FROM call_logs l
+     LEFT JOIN events e ON e.id = l.event_id
+     LEFT JOIN callers ca ON ca.id = l.caller_id
+     WHERE l.contact_id = ANY($1::int[])
+     ORDER BY l.created_at DESC`,
+    [contactIds]
+  );
+
+  const logsByContact = new Map();
+  for (const log of logsRes.rows) {
+    if (!logsByContact.has(log.contact_id)) logsByContact.set(log.contact_id, []);
+    logsByContact.get(log.contact_id).push(log);
+  }
+
+  const byId = new Map();
+  for (const c of contactsRes.rows) {
+    const logs = logsByContact.get(c.id) || [];
+    const counts = {};
+    for (const l of logs) {
+      counts[l.outcome] = (counts[l.outcome] || 0) + 1;
+    }
+    const activeEventLog = logs.find((l) => l.event_id === activeEventId) || null;
+    byId.set(c.id, {
+      ...c,
+      lastCall: logs[0] || null,
+      activeEventLog,
+      historyCounts: counts,
+      fullHistory: logs,
+    });
+  }
+
+  return contactIds.map((id) => byId.get(id)).filter(Boolean);
+}
+
+// Health check for UptimeRobot (keeps Supabase free tier awake)
+app.get('/health', async (_req, res) => {
+  try {
+    const pool = getPool();
+    await pool.query('SELECT 1');
+    res.json({ ok: true, todayIST: getTodayIST() });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// Caller bootstrap
+app.get('/api/bootstrap', async (_req, res) => {
+  try {
+    const pool = getPool();
+    const activeEvent = await getActiveEvent(pool);
+    const callersRes = await pool.query(
+      'SELECT id, name, gender, segments FROM callers WHERE is_active = TRUE ORDER BY name ASC'
+    );
+    res.json({
+      activeEvent,
+      callers: callersRes.rows,
+      todayIST: getTodayIST(),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Caller queue (Today's Calls + Callbacks)
+app.get('/api/caller/:callerId/queue', async (req, res) => {
+  try {
+    const callerId = Number(req.params.callerId);
+    if (!Number.isInteger(callerId)) return res.status(400).json({ error: 'Invalid caller ID.' });
+
+    const pool = getPool();
+    const todayIST = getTodayIST();
+    const activeEvent = await getActiveEvent(pool);
+
+    const assignedRes = await pool.query(
+      `SELECT id FROM contacts
+       WHERE assigned_caller_id = $1 AND assigned_date = $2 AND is_archived = FALSE
+       ORDER BY is_priority DESC, id ASC`,
+      [callerId, todayIST]
+    );
+
+    const callbackRes = await pool.query(
+      `SELECT DISTINCT ON (l.contact_id) l.id AS log_id, l.contact_id, l.callback_time, l.note, l.created_at
+       FROM call_logs l
+       JOIN contacts c ON c.id = l.contact_id
+       WHERE l.caller_id = $1
+         AND l.event_id = $2
+         AND l.callback_time IS NOT NULL
+         AND l.callback_done = FALSE
+         AND c.is_archived = FALSE
+       ORDER BY l.contact_id, l.created_at DESC`,
+      [callerId, activeEvent.id]
+    );
+
+    const doneTodayRes = await pool.query(
+      `SELECT COUNT(*)::int AS cnt
+       FROM call_logs
+       WHERE caller_id = $1
+         AND (created_at AT TIME ZONE 'Asia/Kolkata')::date = $2::date`,
+      [callerId, todayIST]
+    );
+
+    const assignedIds = assignedRes.rows.map((r) => r.id);
+    const callbackIds = callbackRes.rows.map((r) => r.contact_id);
+    const callbackMeta = new Map(callbackRes.rows.map((r) => [r.contact_id, r]));
+
+    const todayCalls = await hydrateContacts(pool, assignedIds, activeEvent.id);
+    const callbacksRaw = await hydrateContacts(pool, callbackIds, activeEvent.id);
+    const callbacks = callbacksRaw.map((c) => ({
+      ...c,
+      pendingCallback: callbackMeta.get(c.id),
+    }));
+
+    res.json({
+      activeEvent,
+      todayIST,
+      completedTodayCount: doneTodayRes.rows[0]?.cnt || 0,
+      todayCalls,
+      callbacks,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Atomic pull ("Take 5 Contacts") with strict Gender Priority Order + Segment + Same-Caller logic
+app.post('/api/caller/:callerId/pull', async (req, res) => {
+  const callerId = Number(req.params.callerId);
+  const count = Math.min(Math.max(Number(req.body?.count) || 5, 1), 15);
+  if (!Number.isInteger(callerId)) return res.status(400).json({ error: 'Invalid caller ID.' });
+
+  const pool = getPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const todayIST = getTodayIST();
+    const activeEvent = await getActiveEvent(client);
+    const urgentMode = await getUrgentMode(client);
+
+    const callerRes = await client.query(
+      'SELECT id, name, gender, segments, is_active FROM callers WHERE id = $1',
+      [callerId]
+    );
+    const caller = callerRes.rows[0];
+    if (!caller || !caller.is_active) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Caller not found or inactive.' });
+    }
+
+    const lowerSegments = (caller.segments || ['General']).map((s) => String(s).trim().toLowerCase());
+    const allowAnySegment =
+      lowerSegments.includes('any') || lowerSegments.includes('all') || lowerSegments.includes('*');
+
+    const pickRes = await client.query(
+      `WITH candidate_contacts AS (
+         SELECT c.id,
+                CASE
+                  WHEN $2 = 'Female' THEN
+                    CASE c.gender WHEN 'Female' THEN 1 WHEN 'Unknown' THEN 2 ELSE 3 END
+                  ELSE
+                    CASE c.gender WHEN 'Male' THEN 1 WHEN 'Unknown' THEN 2 ELSE 3 END
+                END AS gender_rank,
+                c.is_priority,
+                (c.last_caller_id = $1) AS is_same_caller,
+                EXISTS (
+                  SELECT 1 FROM call_logs l0
+                  WHERE l0.contact_id = c.id AND l0.event_id = $3
+                ) AS called_in_event
+         FROM contacts c
+         LEFT JOIN callers lc ON lc.id = c.last_caller_id
+         WHERE c.is_archived = FALSE
+           AND (c.assigned_caller_id IS NULL OR c.assigned_date < $4::date)
+           AND ($5::boolean = TRUE OR LOWER(c.segment) = ANY($6::text[]))
+           AND NOT EXISTS (
+             SELECT 1 FROM call_logs lt
+             WHERE lt.contact_id = c.id
+               AND lt.event_id = $3
+               AND lt.outcome = ANY($7::text[])
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM call_logs ltoday
+             WHERE ltoday.contact_id = c.id
+               AND ltoday.event_id = $3
+               AND (ltoday.created_at AT TIME ZONE 'Asia/Kolkata')::date = $4::date
+           )
+           AND (
+             $8::boolean = TRUE
+             OR c.last_caller_id IS NULL
+             OR c.last_caller_id = $1
+             OR lc.id IS NULL
+             OR lc.is_active = FALSE
+             OR lc.last_active_at < NOW() - INTERVAL '7 days'
+           )
+         ORDER BY gender_rank ASC, c.is_priority DESC, is_same_caller DESC, called_in_event ASC, c.id ASC
+         LIMIT $9
+         FOR UPDATE OF c SKIP LOCKED
+       )
+       UPDATE contacts c
+       SET assigned_caller_id = $1,
+           assigned_date = $4::date,
+           updated_at = NOW()
+       FROM candidate_contacts cc
+       WHERE c.id = cc.id
+       RETURNING c.id`,
+      [
+        caller.id,
+        caller.gender,
+        activeEvent.id,
+        todayIST,
+        allowAnySegment,
+        lowerSegments,
+        TERMINAL_OUTCOMES,
+        urgentMode,
+        count,
+      ]
+    );
+
+    await client.query('UPDATE callers SET last_active_at = NOW() WHERE id = $1', [caller.id]);
+    await client.query('COMMIT');
+
+    res.json({ pulledCount: pickRes.rows.length, pulledIds: pickRes.rows.map((r) => r.id) });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// Log call outcome
+app.post('/api/caller/:callerId/log', async (req, res) => {
+  const callerId = Number(req.params.callerId);
+  const { contactId, outcome, isInterested, removeFromGroup, callbackTime, note } = req.body || {};
+
+  if (!Number.isInteger(callerId) || !Number.isInteger(Number(contactId))) {
+    return res.status(400).json({ error: 'Invalid callerId or contactId.' });
+  }
+  if (!VALID_OUTCOMES.includes(outcome)) {
+    return res.status(400).json({ error: 'Please select a valid call outcome.' });
+  }
+
+  const pool = getPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const activeEvent = await getActiveEvent(client);
+
+    // Mark any prior pending callbacks for this contact in this event as done
+    await client.query(
+      `UPDATE call_logs
+       SET callback_done = TRUE
+       WHERE contact_id = $1 AND event_id = $2 AND callback_done = FALSE`,
+      [Number(contactId), activeEvent.id]
+    );
+
+    const cleanCallback = callbackTime && String(callbackTime).trim() ? String(callbackTime).trim() : null;
+    const shouldArchive = Boolean(removeFromGroup);
+
+    await client.query(
+      `INSERT INTO call_logs
+         (event_id, contact_id, caller_id, outcome, is_interested, remove_from_group, callback_time, callback_done, note)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        activeEvent.id,
+        Number(contactId),
+        callerId,
+        outcome,
+        Boolean(isInterested),
+        shouldArchive,
+        shouldArchive ? null : cleanCallback,
+        shouldArchive || !cleanCallback,
+        String(note || '').trim(),
+      ]
+    );
+
+    await client.query(
+      `UPDATE contacts
+       SET last_caller_id = $1,
+           assigned_caller_id = NULL,
+           assigned_date = NULL,
+           is_archived = CASE WHEN $2::boolean = TRUE THEN TRUE ELSE is_archived END,
+           updated_at = NOW()
+       WHERE id = $3`,
+      [callerId, shouldArchive, Number(contactId)]
+    );
+
+    await client.query('UPDATE callers SET last_active_at = NOW() WHERE id = $1', [callerId]);
+    await client.query('COMMIT');
+    res.json({ ok: true });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// Caller returns remaining calls
+app.post('/api/caller/:callerId/release', async (req, res) => {
+  try {
+    const callerId = Number(req.params.callerId);
+    const pool = getPool();
+    const todayIST = getTodayIST();
+    const result = await pool.query(
+      `UPDATE contacts
+       SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
+       WHERE assigned_caller_id = $1 AND assigned_date = $2`,
+      [callerId, todayIST]
+    );
+    res.json({ ok: true, releasedCount: result.rowCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ================= ADMIN ROUTES =================
+
+app.post('/api/admin/verify', requireAdmin, (_req, res) => {
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
+  try {
+    const pool = getPool();
+    const todayIST = getTodayIST();
+    const activeEvent = await getActiveEvent(pool);
+    const urgentMode = await getUrgentMode(pool);
+
+    const eventsRes = await pool.query(
+      'SELECT id, name, is_active, created_at FROM events ORDER BY is_active DESC, id DESC'
+    );
+    const selectedEventId = Number(req.query.eventId) || activeEvent.id;
+
+    const callersRes = await pool.query(
+      `SELECT ca.id, ca.name, ca.gender, ca.segments, ca.is_active, ca.last_active_at,
+              (SELECT COUNT(*)::int FROM contacts c
+               WHERE c.assigned_caller_id = ca.id AND c.assigned_date = $1 AND c.is_archived = FALSE) AS pending_today,
+              (SELECT COUNT(*)::int FROM call_logs l
+               WHERE l.caller_id = ca.id AND (l.created_at AT TIME ZONE 'Asia/Kolkata')::date = $1::date) AS done_today
+       FROM callers ca
+       ORDER BY ca.is_active DESC, ca.name ASC`,
+      [todayIST]
+    );
+
+    const segmentsRes = await pool.query(
+      'SELECT DISTINCT segment FROM contacts ORDER BY segment ASC'
+    );
+
+    const contactsRes = await pool.query(
+      `SELECT c.id, c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
+              c.imported_history, c.last_caller_id, lc.name AS last_caller_name,
+              c.assigned_caller_id, ac.name AS assigned_caller_name, c.assigned_date,
+              ll.outcome AS event_outcome,
+              ll.is_interested AS event_interested,
+              ll.remove_from_group AS event_remove_group,
+              ll.note AS event_note,
+              ll.created_at AS event_logged_at,
+              lca.name AS event_caller_name
+       FROM contacts c
+       LEFT JOIN callers lc ON lc.id = c.last_caller_id
+       LEFT JOIN callers ac ON ac.id = c.assigned_caller_id AND c.assigned_date = $2::date
+       LEFT JOIN LATERAL (
+         SELECT outcome, is_interested, remove_from_group, note, created_at, caller_id
+         FROM call_logs
+         WHERE contact_id = c.id AND event_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) ll ON TRUE
+       LEFT JOIN callers lca ON lca.id = ll.caller_id
+       ORDER BY c.is_priority DESC, c.id ASC`,
+      [selectedEventId, todayIST]
+    );
+
+    const allContacts = contactsRes.rows;
+
+    // Summary stats for selected event (non-archived contacts)
+    const stats = {
+      totalActive: 0,
+      notCalled: 0,
+      Confirmed: 0,
+      Maybe: 0,
+      'Busy/Outstation': 0,
+      'No Answer': 0,
+      'Not Interested': 0,
+      interestedTag: 0,
+      removeGroupTag: 0,
+    };
+
+    for (const c of allContacts) {
+      if (c.event_remove_group) stats.removeGroupTag++;
+      if (c.is_archived) continue;
+      stats.totalActive++;
+      if (!c.event_outcome) {
+        stats.notCalled++;
+      } else if (stats[c.event_outcome] !== undefined) {
+        stats[c.event_outcome]++;
+      }
+      if (c.event_interested) stats.interestedTag++;
+    }
+
+    // Apply filters
+    const {
+      outcome = 'ALL',
+      segment = 'ALL',
+      interested = 'false',
+      removeGroup = 'false',
+      priority = 'false',
+      showArchived = 'false',
+      search = '',
+    } = req.query;
+
+    const q = String(search || '').trim().toLowerCase();
+    const filtered = allContacts.filter((c) => {
+      if (showArchived !== 'true' && c.is_archived) return false;
+      if (segment !== 'ALL' && c.segment.toLowerCase() !== String(segment).toLowerCase()) return false;
+      if (outcome === 'NOT_CALLED' && c.event_outcome) return false;
+      if (outcome !== 'ALL' && outcome !== 'NOT_CALLED' && c.event_outcome !== outcome) return false;
+      if (interested === 'true' && !c.event_interested) return false;
+      if (removeGroup === 'true' && !c.event_remove_group) return false;
+      if (priority === 'true' && !c.is_priority) return false;
+      if (q) {
+        const hay = `${c.name} ${c.phone} ${c.segment} ${c.event_note || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    res.json({
+      activeEvent,
+      selectedEventId,
+      events: eventsRes.rows,
+      urgentMode,
+      todayIST,
+      stats,
+      callers: callersRes.rows,
+      segments: segmentsRes.rows.map((r) => r.segment),
+      contacts: filtered,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/settings/urgent-mode', requireAdmin, async (req, res) => {
+  try {
+    const enabled = Boolean(req.body?.enabled);
+    const pool = getPool();
+    await pool.query(
+      `INSERT INTO settings (key, value, updated_at)
+       VALUES ('urgent_mode', $1, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [enabled ? 'true' : 'false']
+    );
+    res.json({ ok: true, urgentMode: enabled });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/callers', requireAdmin, async (req, res) => {
+  try {
+    const name = String(req.body?.name || '').trim();
+    const gender = req.body?.gender === 'Female' ? 'Female' : 'Male';
+    const segments = parseSegmentsInput(req.body?.segments);
+    if (!name) return res.status(400).json({ error: 'Caller name is required.' });
+
+    const pool = getPool();
+    const result = await pool.query(
+      `INSERT INTO callers (name, gender, segments, is_active)
+       VALUES ($1, $2, $3, TRUE)
+       RETURNING *`,
+      [name, gender, segments]
+    );
+    res.json({ ok: true, caller: result.rows[0] });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/api/admin/callers/:id', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { name, gender, segments, is_active } = req.body || {};
+    const pool = getPool();
+    const cur = await pool.query('SELECT * FROM callers WHERE id = $1', [id]);
+    if (!cur.rows.length) return res.status(404).json({ error: 'Caller not found.' });
+
+    const existing = cur.rows[0];
+    const nextName = name !== undefined ? String(name).trim() : existing.name;
+    const nextGender = gender !== undefined ? (gender === 'Female' ? 'Female' : 'Male') : existing.gender;
+    const nextSegments = segments !== undefined ? parseSegmentsInput(segments) : existing.segments;
+    const nextActive = is_active !== undefined ? Boolean(is_active) : existing.is_active;
+
+    const result = await pool.query(
+      `UPDATE callers
+       SET name = $1, gender = $2, segments = $3, is_active = $4
+       WHERE id = $5
+       RETURNING *`,
+      [nextName, nextGender, nextSegments, nextActive, id]
+    );
+    res.json({ ok: true, caller: result.rows[0] });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/callers/:id/release', requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const pool = getPool();
+    const result = await pool.query(
+      `UPDATE contacts
+       SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
+       WHERE assigned_caller_id = $1`,
+      [id]
+    );
+    res.json({ ok: true, releasedCount: result.rowCount });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/contacts', requireAdmin, async (req, res) => {
+  try {
+    const name = String(req.body?.name || '').trim() || 'Unnamed Contact';
+    const phone = normalizePhone(req.body?.phone);
+    if (!phone) return res.status(400).json({ error: 'Valid 10-digit phone number is required.' });
+    const gender = normalizeGender(req.body?.gender);
+    const segment = normalizeSegment(req.body?.segment);
+    const isPriority = Boolean(req.body?.isPriority);
+    const importedHistory = String(req.body?.importedHistory || '').trim();
+
+    const pool = getPool();
+    const result = await pool.query(
+      `INSERT INTO contacts (name, phone, gender, segment, is_priority, imported_history)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING *`,
+      [name, phone, gender, segment, isPriority, importedHistory]
+    );
+    res.json({ ok: true, contact: result.rows[0] });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/contacts/bulk', requireAdmin, async (req, res) => {
+  try {
+    const { contactIds = [], action, callerId } = req.body || {};
+    const ids = contactIds.map(Number).filter(Number.isInteger);
+    if (!ids.length) return res.status(400).json({ error: 'Select at least one contact.' });
+
+    const pool = getPool();
+    const todayIST = getTodayIST();
+
+    if (action === 'mark_priority') {
+      await pool.query('UPDATE contacts SET is_priority = TRUE, updated_at = NOW() WHERE id = ANY($1::int[])', [ids]);
+    } else if (action === 'unmark_priority') {
+      await pool.query('UPDATE contacts SET is_priority = FALSE, updated_at = NOW() WHERE id = ANY($1::int[])', [ids]);
+    } else if (action === 'archive') {
+      await pool.query(
+        'UPDATE contacts SET is_archived = TRUE, assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW() WHERE id = ANY($1::int[])',
+        [ids]
+      );
+    } else if (action === 'unarchive') {
+      await pool.query('UPDATE contacts SET is_archived = FALSE, updated_at = NOW() WHERE id = ANY($1::int[])', [ids]);
+    } else if (action === 'assign_caller') {
+      const cId = Number(callerId);
+      if (!Number.isInteger(cId)) return res.status(400).json({ error: 'Select a valid caller.' });
+      await pool.query(
+        'UPDATE contacts SET assigned_caller_id = $1, assigned_date = $2::date, updated_at = NOW() WHERE id = ANY($3::int[]) AND is_archived = FALSE',
+        [cId, todayIST, ids]
+      );
+    } else {
+      return res.status(400).json({ error: 'Unknown bulk action.' });
+    }
+
+    res.json({ ok: true, affected: ids.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/events/start', requireAdmin, async (req, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) return res.status(400).json({ error: 'Please enter a new Event Name.' });
+
+  const pool = getPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('UPDATE events SET is_active = FALSE WHERE is_active = TRUE');
+    const created = await client.query(
+      'INSERT INTO events (name, is_active) VALUES ($1, TRUE) RETURNING *',
+      [name]
+    );
+    // Clear today's pending assignments cleanly so new event starts fresh
+    await client.query('UPDATE contacts SET assigned_caller_id = NULL, assigned_date = NULL');
+    await client.query('COMMIT');
+    res.json({ ok: true, event: created.rows[0] });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+async function parseUploadPayload(body) {
+  if (body?.xlsxBase64) {
+    const buffer = Buffer.from(body.xlsxBase64, 'base64');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+    const ws = wb.worksheets[0];
+    if (!ws) return [];
+    const rows = [];
+    ws.eachRow((row, rowNumber) => {
+      const vals = row.values.slice(1).map((v) => (v && typeof v === 'object' && v.text ? v.text : v));
+      if (rowNumber === 1) {
+        const joined = vals.join(' ').toLowerCase();
+        if (joined.includes('phone') || joined.includes('mobile') || joined.includes('name')) return;
+      }
+      const name = String(vals[0] || '').trim() || 'Unnamed Contact';
+      const rawPhone = String(vals[1] || '').trim();
+      const phone = normalizePhone(rawPhone);
+      const gender = normalizeGender(vals[2]);
+      const segment = normalizeSegment(vals[3]);
+      const importedHistory = String(vals[4] || '').trim();
+      if (!name && !rawPhone) return;
+      rows.push({ rowNumber, name, rawPhone, phone, gender, segment, importedHistory });
+    });
+    return rows;
+  }
+  return parsePastedContacts(body?.text || '');
+}
+
+app.post('/api/admin/import/preview', requireAdmin, async (req, res) => {
+  try {
+    const rows = await parseUploadPayload(req.body);
+    const pool = getPool();
+    const existingRes = await pool.query('SELECT phone FROM contacts');
+    const existingSet = new Set(existingRes.rows.map((r) => r.phone));
+    const preview = buildImportPreview(rows, existingSet);
+    res.json({
+      totalRows: preview.totalRows,
+      validCount: preview.validCount,
+      duplicatesSkipped: preview.duplicatesSkipped,
+      invalidPhones: preview.invalidPhones,
+      missingGender: preview.missingGender,
+      sampleValid: preview.sampleValid,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/import/commit', requireAdmin, async (req, res) => {
+  try {
+    const rows = await parseUploadPayload(req.body);
+    const pool = getPool();
+    const existingRes = await pool.query('SELECT phone FROM contacts');
+    const existingSet = new Set(existingRes.rows.map((r) => r.phone));
+    const preview = buildImportPreview(rows, existingSet);
+
+    if (!preview.validRows.length) {
+      return res.json({ ok: true, inserted: 0, duplicatesSkipped: preview.duplicatesSkipped });
+    }
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      let inserted = 0;
+      for (const r of preview.validRows) {
+        const ins = await client.query(
+          `INSERT INTO contacts (name, phone, gender, segment, imported_history)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (phone) DO NOTHING`,
+          [r.name, r.phone, r.gender, r.segment, r.importedHistory]
+        );
+        inserted += ins.rowCount;
+      }
+      await client.query('COMMIT');
+      res.json({
+        ok: true,
+        inserted,
+        duplicatesSkipped: preview.duplicatesSkipped,
+        invalidPhones: preview.invalidPhones,
+        missingGender: preview.missingGender,
+      });
+    } catch (e) {
+      await client.query('ROLLBACK');
+      throw e;
+    } finally {
+      client.release();
+    }
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// 1-Click formatted .xlsx download (phone numbers strictly stored as text)
+app.get('/api/admin/export', requireAdmin, async (req, res) => {
+  try {
+    const pool = getPool();
+    const activeEvent = await getActiveEvent(pool);
+    const eventId = Number(req.query.eventId) || activeEvent.id;
+
+    const contactsRes = await pool.query(
+      `SELECT c.name, c.phone, c.gender, c.segment, c.is_priority, c.is_archived,
+              lc.name AS last_caller, ll.outcome, ll.is_interested, ll.remove_from_group,
+              ll.note, c.imported_history
+       FROM contacts c
+       LEFT JOIN callers lc ON lc.id = c.last_caller_id
+       LEFT JOIN LATERAL (
+         SELECT outcome, is_interested, remove_from_group, note
+         FROM call_logs
+         WHERE contact_id = c.id AND event_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) ll ON TRUE
+       ORDER BY c.is_archived ASC, c.is_priority DESC, c.id ASC`,
+      [eventId]
+    );
+
+    const logsRes = await pool.query(
+      `SELECT e.name AS event_name, c.name AS contact_name, c.phone, ca.name AS caller_name,
+              l.outcome, l.is_interested, l.remove_from_group, l.callback_time, l.note, l.created_at
+       FROM call_logs l
+       JOIN events e ON e.id = l.event_id
+       JOIN contacts c ON c.id = l.contact_id
+       LEFT JOIN callers ca ON ca.id = l.caller_id
+       WHERE l.event_id = $1
+       ORDER BY l.created_at DESC`,
+      [eventId]
+    );
+
+    const wb = new ExcelJS.Workbook();
+    const ws1 = wb.addWorksheet('Contacts');
+    ws1.columns = [
+      { header: 'Name', key: 'name', width: 22 },
+      { header: 'Phone', key: 'phone', width: 15 },
+      { header: 'Gender', key: 'gender', width: 10 },
+      { header: 'Segment', key: 'segment', width: 14 },
+      { header: 'Priority', key: 'priority', width: 10 },
+      { header: 'Archived', key: 'archived', width: 10 },
+      { header: 'Outcome', key: 'outcome', width: 16 },
+      { header: 'Interested', key: 'interested', width: 12 },
+      { header: 'Remove Group', key: 'remove', width: 14 },
+      { header: 'Last Caller', key: 'lastCaller', width: 18 },
+      { header: 'Latest Note', key: 'note', width: 32 },
+      { header: 'Imported History', key: 'imported', width: 32 },
+    ];
+    ws1.getRow(1).font = { bold: true };
+    ws1.getColumn('phone').numFmt = '@';
+
+    for (const c of contactsRes.rows) {
+      ws1.addRow({
+        name: c.name,
+        phone: String(c.phone),
+        gender: c.gender,
+        segment: c.segment,
+        priority: c.is_priority ? 'Yes' : 'No',
+        archived: c.is_archived ? 'Yes' : 'No',
+        outcome: c.outcome || 'Not Called',
+        interested: c.is_interested ? 'Yes' : '',
+        remove: c.remove_from_group ? 'Yes' : '',
+        lastCaller: c.last_caller || '',
+        note: c.note || '',
+        imported: c.imported_history || '',
+      });
+    }
+
+    const ws2 = wb.addWorksheet('Call Logs');
+    ws2.columns = [
+      { header: 'Event', key: 'event', width: 20 },
+      { header: 'Contact', key: 'contact', width: 22 },
+      { header: 'Phone', key: 'phone', width: 15 },
+      { header: 'Caller', key: 'caller', width: 18 },
+      { header: 'Outcome', key: 'outcome', width: 16 },
+      { header: 'Interested', key: 'interested', width: 12 },
+      { header: 'Remove Group', key: 'remove', width: 14 },
+      { header: 'Callback Time', key: 'callback', width: 14 },
+      { header: 'Note', key: 'note', width: 36 },
+      { header: 'Logged At (IST)', key: 'createdAt', width: 22 },
+    ];
+    ws2.getRow(1).font = { bold: true };
+    ws2.getColumn('phone').numFmt = '@';
+
+    for (const l of logsRes.rows) {
+      const istStr = new Date(new Date(l.created_at).getTime() + 5.5 * 3600 * 1000)
+        .toISOString()
+        .replace('T', ' ')
+        .slice(0, 16);
+      ws2.addRow({
+        event: l.event_name,
+        contact: l.contact_name,
+        phone: String(l.phone),
+        caller: l.caller_name || '',
+        outcome: l.outcome,
+        interested: l.is_interested ? 'Yes' : '',
+        remove: l.remove_from_group ? 'Yes' : '',
+        callback: l.callback_time || '',
+        note: l.note || '',
+        createdAt: istStr,
+      });
+    }
+
+    const buf = await wb.xlsx.writeBuffer();
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    );
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="Outreach_Export_${getTodayIST()}.xlsx"`
+    );
+    res.send(Buffer.from(buf));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+module.exports = app;

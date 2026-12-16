@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Outreach Admin</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="container-wide">
+    <div class="topbar">
+      <div class="brand">
+        <span>Outreach Admin</span>
+        <span id="adminEventBadge" class="event-pill">Locked</span>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <a href="/" class="btn btn-sm">Caller Link</a>
+        <button id="lockBtn" class="btn btn-sm hidden">Lock</button>
+      </div>
+    </div>
+
+    <!-- 1-Time Admin PIN Gate -->
+    <div id="pinGate" class="card" style="max-width:400px; margin:40px auto;">
+      <h3 style="margin:0 0 6px;">Enter Admin PIN</h3>
+      <p class="muted" style="margin:0 0 12px;">Your phone remembers this PIN once verified.</p>
+      <input type="password" id="pinInput" placeholder="Admin PIN" style="margin-bottom:10px;" />
+      <button id="unlockBtn" class="btn btn-primary btn-full">Unlock Admin</button>
+    </div>
+
+    <!-- Main Admin Panel -->
+    <div id="adminMain" class="hidden">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="contacts">Contacts</button>
+        <button class="tab-btn" data-tab="callers">Callers</button>
+        <button class="tab-btn" data-tab="events">Events</button>
+        <button class="tab-btn" data-tab="io">Import / Export</button>
+      </div>
+
+      <!-- TAB 1: CONTACTS -->
+      <div id="panel_contacts">
+        <div id="statsGrid" class="stats-grid"></div>
+
+        <div class="card">
+          <div class="filters-grid">
+            <select id="filterEvent"></select>
+            <select id="filterOutcome">
+              <option value="ALL">All Outcomes</option>
+              <option value="NOT_CALLED">Not Called</option>
+              <option value="Confirmed">Confirmed</option>
+              <option value="Maybe">Maybe</option>
+              <option value="Busy/Outstation">Busy / Outstation</option>
+              <option value="No Answer">No Answer</option>
+              <option value="Not Interested">Not Interested</option>
+            </select>
+            <select id="filterSegment"><option value="ALL">All Segments</option></select>
+            <input type="text" id="filterSearch" placeholder="Search name, phone, note..." />
+          </div>
+          <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fInterested" /> Interested only</label>
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fRemove" /> Remove from group</label>
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fPriority" /> Priority only</label>
+            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fArchived" /> Show archived</label>
+            <button id="applyFiltersBtn" class="btn btn-primary btn-sm">Apply</button>
+          </div>
+
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; padding-top:10px; border-top:1px solid var(--border);">
+            <button id="bulkPriorityBtn" class="btn btn-sm">★ Mark Priority</button>
+            <button id="bulkUnpriorityBtn" class="btn btn-sm">Remove Priority</button>
+            <select id="bulkCallerSelect" style="width:auto; padding:6px 10px;"></select>
+            <button id="bulkAssignBtn" class="btn btn-sm btn-primary">Assign Selected</button>
+            <button id="bulkArchiveBtn" class="btn btn-sm btn-danger">Archive Selected</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th><input type="checkbox" id="selectAllChk" /></th>
+                <th>Name &amp; Phone</th>
+                <th>Gender / Segment</th>
+                <th>Outcome</th>
+                <th>Assigned / Last</th>
+                <th>Note</th>
+              </tr>
+            </thead>
+            <tbody id="contactsTbody"></tbody>
+          </table>
+        </div>
+
+        <div class="card" style="margin-top:14px;">
+          <h4 style="margin:0 0 10px;">+ Add Single Contact</h4>
+          <div class="filters-grid">
+            <input type="text" id="newCName" placeholder="Full Name" />
+            <input type="text" id="newCPhone" placeholder="10-digit Phone" />
+            <select id="newCGender">
+              <option value="Unknown">Gender: Unknown</option>
+              <option value="Male">Male</option>
+              <option value="Female">Female</option>
+            </select>
+            <input type="text" id="newCSegment" placeholder="Segment (e.g. GSVM, General)" value="General" />
+          </div>
+          <button id="addContactBtn" class="btn btn-primary btn-sm">Add Contact</button>
+        </div>
+      </div>
+
+      <!-- TAB 2: CALLERS -->
+      <div id="panel_callers" class="hidden">
+        <div class="card" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+          <div>
+            <strong>Urgent Event Mode</strong>
+            <div class="muted">When ON, Same-Caller locks are ignored so today's active callers can call anyone.</div>
+          </div>
+          <button id="urgentToggleBtn" class="btn btn-sm">OFF</button>
+        </div>
+
+        <div class="table-wrap" style="margin-bottom:14px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Caller</th>
+                <th>Gender</th>
+                <th>Allowed Segments</th>
+                <th>Today (Done / Pending)</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="callersTbody"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <h4 style="margin:0 0 10px;">+ Add Caller</h4>
+          <div class="filters-grid">
+            <input type="text" id="newCallerName" placeholder="Caller Name" />
+            <select id="newCallerGender">
+              <option value="Male">Male</option>
+              <option value="Female">Female</option>
+            </select>
+            <input type="text" id="newCallerSegments" placeholder="Segments (e.g. GSVM, General or ANY)" value="General" />
+          </div>
+          <button id="addCallerBtn" class="btn btn-primary btn-sm">Add Caller</button>
+        </div>
+      </div>
+
+      <!-- TAB 3: EVENTS -->
+      <div id="panel_events" class="hidden">
+        <div class="card">
+          <h3 style="margin:0 0 6px;">Start New Event</h3>
+          <p class="muted" style="margin:0 0 12px;">
+            Saves the current event's results permanently in Past Events and resets active contacts (except Archived) back to Not Called.
+          </p>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <input type="text" id="newEventName" placeholder="e.g. Jan Gita Samvaad" style="flex:1; min-width:220px;" />
+            <button id="startEventBtn" class="btn btn-primary">Start New Event</button>
+          </div>
+        </div>
+        <div class="card">
+          <h4 style="margin:0 0 10px;">All Events</h4>
+          <div id="eventsList"></div>
+        </div>
+      </div>
+
+      <!-- TAB 4: IMPORT / EXPORT -->
+      <div id="panel_io" class="hidden">
+        <div class="card">
+          <h3 style="margin:0 0 6px;">1-Click Excel Backup (.xlsx)</h3>
+          <p class="muted" style="margin:0 0 12px;">
+            Downloads Contacts and Call Logs for the selected event with clean text-formatted 10-digit phone numbers.
+          </p>
+          <button id="exportBtn" class="btn btn-green">Download .xlsx Workbook</button>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 6px;">Import Contacts (With Preview)</h3>
+          <p class="muted" style="margin:0 0 10px;">
+            Columns order: <code>Name, Phone, Gender, Segment, Past History</code>. Duplicates are skipped automatically.
+          </p>
+          <div style="margin-bottom:10px;">
+            <input type="file" id="importFile" accept=".xlsx,.csv,.txt" />
+          </div>
+          <div class="muted" style="margin-bottom:6px;">Or paste rows directly (comma or tab separated):</div>
+          <textarea id="importText" placeholder="Ananya Verma, 9876543210, Female, GSVM, Attended Nov Event"></textarea>
+          <div style="display:flex; gap:8px; margin-top:10px;">
+            <button id="previewImportBtn" class="btn btn-primary">Preview Import</button>
+            <button id="commitImportBtn" class="btn btn-green hidden">Confirm Import</button>
+          </div>
+          <div id="importPreviewBox" class="hidden" style="margin-top:12px;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/admin.js"></script>
+</body>
+</html>

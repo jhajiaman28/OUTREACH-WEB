@@ -351,7 +351,7 @@ app.post('/api/caller/:callerId/pull', async (req, res) => {
              SELECT 1 FROM call_logs lt
              WHERE lt.contact_id = c.id
                AND lt.event_id = $3
-               AND lt.outcome = ANY($7::text[])
+               AND (lt.outcome = ANY($7::text[]) OR lt.remove_from_group = TRUE)
            )
            AND NOT EXISTS (
              SELECT 1 FROM call_logs ltoday
@@ -416,6 +416,7 @@ app.post('/api/caller/:callerId/log', async (req, res) => {
   }
 
   const removeFlag = Boolean(removeFromGroup);
+  const finalOutcome = removeFlag ? 'Not Interested' : outcome;
   const interestedFlag = removeFlag ? false : Boolean(isInterested);
 
   const pool = getPool();
@@ -444,7 +445,7 @@ app.post('/api/caller/:callerId/log', async (req, res) => {
         activeEvent.id,
         Number(contactId),
         callerId,
-        outcome,
+        finalOutcome,
         interestedFlag,
         removeFlag,
         cleanCallback,

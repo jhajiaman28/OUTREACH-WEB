@@ -195,7 +195,7 @@ function renderContactCard(c, { isDoneCard = false, isLookup = false } = {}) {
       <div class="actions-row">
         <a class="btn btn-green" href="tel:+91${encodeURIComponent(c.phone)}">Call</a>
         <a class="btn" href="https://wa.me/91${encodeURIComponent(c.phone)}" target="_blank" rel="noopener">WhatsApp</a>
-        <button class="btn btn-primary" onclick="openLogModal(${c.id})">${isDoneCard ? 'Update Log' : 'Log Call'}</button>
+        <button class="btn btn-primary" onclick="openLogModal(${c.id})">${isDoneCard ? 'Update Response' : 'Response'}</button>
       </div>
     </div>
   `;
@@ -336,6 +336,10 @@ $('chkRemoveGroup').addEventListener('change', (e) => {
     $('chkInterested').checked = false;
     $('chkCallback').checked = false;
     $('callbackTimeWrap').classList.add('hidden');
+    selectedOutcome = 'Not Interested';
+    document.querySelectorAll('.outcome-btn').forEach((b) => {
+      b.classList.toggle('selected', b.dataset.outcome === 'Not Interested');
+    });
   }
 });
 
@@ -430,6 +434,7 @@ $('returnRemainingBtn').addEventListener('click', async () => {
 document.querySelectorAll('.outcome-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     selectedOutcome = btn.dataset.outcome;
+    if (selectedOutcome !== 'Not Interested') $('chkRemoveGroup').checked = false;
     document.querySelectorAll('.outcome-btn').forEach((b) => b.classList.remove('selected'));
     btn.classList.add('selected');
   });

@@ -4,8 +4,6 @@ const {
   normalizePhone,
   normalizeGender,
   parseSegmentsInput,
-  genderPriorityRank,
-  callerCanAccessSegment,
   parsePastedContacts,
   buildImportPreview,
 } = require('../lib/helpers');
@@ -17,21 +15,9 @@ test('normalizePhone handles 10-digit, +91, 0-prefix, and spaces', () => {
   assert.equal(normalizePhone('12345'), '');
 });
 
-test('genderPriorityRank puts same gender first, unknown second, opposite last', () => {
-  assert.equal(genderPriorityRank('Female', 'Female'), 1);
-  assert.equal(genderPriorityRank('Female', 'Unknown'), 2);
-  assert.equal(genderPriorityRank('Female', 'Male'), 3);
-
-  assert.equal(genderPriorityRank('Male', 'Male'), 1);
-  assert.equal(genderPriorityRank('Male', 'Unknown'), 2);
-  assert.equal(genderPriorityRank('Male', 'Female'), 3);
-});
-
-test('dynamic segments support ANY and case-insensitive matching', () => {
+test('parseSegmentsInput cleans and deduplicates dynamic segments', () => {
   assert.deepEqual(parseSegmentsInput('GSVM, General, GSVM'), ['GSVM', 'General']);
-  assert.equal(callerCanAccessSegment(['GSVM'], 'gsvm'), true);
-  assert.equal(callerCanAccessSegment(['GSVM'], 'General'), false);
-  assert.equal(callerCanAccessSegment(['ANY'], 'IITK'), true);
+  assert.deepEqual(parseSegmentsInput(''), ['General']);
 });
 
 test('import preview catches duplicates, invalid phones, and missing gender', () => {

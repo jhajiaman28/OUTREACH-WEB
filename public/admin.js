@@ -2,6 +2,14 @@ const PIN_KEY = 'outreach_admin_pin';
 let adminPin = localStorage.getItem(PIN_KEY) || '';
 let dashboard = null;
 let lastImportPayload = null;
+const activeOutcomes = new Set();
+let filterInterested = false;
+let filterRemoveGroup = false;
+let filterPriority = false;
+let filterAssigned = false;
+let filterArchived = false;
+const selectedContactIds = new Set();
+let activeBulkSub = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -64,15 +72,15 @@ async function loadDashboard() {
   try {
     const params = new URLSearchParams();
     if ($('filterEvent').value) params.set('eventId', $('filterEvent').value);
-    params.set('outcome', $('filterOutcome').value);
+    params.set('outcome', activeOutcomes.size ? [...activeOutcomes].join(',') : 'ALL');
     params.set('segment', $('filterSegment').value);
     params.set('batch', $('filterBatch').value);
     params.set('gender', $('filterGender').value);
-    params.set('interested', String($('fInterested').checked));
-    params.set('removeGroup', String($('fRemove').checked));
-    params.set('priority', String($('fPriority').checked));
-    params.set('assignedOnly', String($('fAssigned').checked));
-    params.set('showArchived', String($('fArchived').checked));
+    params.set('interested', String(filterInterested));
+    params.set('removeGroup', String(filterRemoveGroup));
+    params.set('priority', String(filterPriority));
+    params.set('assignedOnly', String(filterAssigned));
+    params.set('showArchived', String(filterArchived));
     params.set('search', $('filterSearch').value.trim());
 
     dashboard = await adminApi(`/api/admin/dashboard?${params.toString()}`);
@@ -87,7 +95,7 @@ async function loadDashboard() {
     const evSel = $('filterEvent');
     const prevEv = evSel.value || String(dashboard.selectedEventId);
     evSel.innerHTML = dashboard.events
-      .map((e) => `<option value="${e.id}">${escapeHtml(e.name)}${e.is_active ? ' (Active)' : ''}</option>`)
+      .map((e) => `<option value="${e.id}">${escapeHtml(e.name)}${e.is_active ? ' ★' : ''}</option>`)
       .join('');
     evSel.value = prevEv;
 
@@ -117,31 +125,50 @@ async function loadDashboard() {
 function renderStats() {
   const s = dashboard.stats;
   const items = [
-    ['Not Called', s.notCalled],
-    ['Confirmed', s.Confirmed],
-    ['Maybe', s.Maybe],
-    ['Busy', s['Busy/Outstation']],
-    ['No Answer', s['No Answer']],
-    ['Not Interested', s['Not Interested']],
-    ['Interested Tag', s.interestedTag],
-    ['Remove Group', s.removeGroupTag],
+    { key: 'NOT_CALLED', type: 'outcome', label: 'Not Called', val: s.notCalled },
+    { key: 'Confirmed', type: 'outcome', label: 'Confirmed', val: s.Confirmed },
+    { key: 'Maybe', type: 'outcome', label: 'Maybe', val: s.Maybe },
+    { key: 'Busy/Outstation', type: 'outcome', label: 'Busy', val: s['Busy/Outstation'] },
+    { key: 'No Answer', type: 'outcome', label: 'No Answer', val: s['No Answer'] },
+    { key: 'Not Interested', type: 'outcome', label: 'Not Interested', val: s['Not Interested'] },
+    { key: 'INTERESTED', type: 'flag', label: 'Interested Tag', val: s.interestedTag },
+    { key: 'REMOVE_GROUP', type: 'flag', label: 'Remove Group', val: s.removeGroupTag },
   ];
   $('statsGrid').innerHTML = items
-    .map(
-      ([label, val]) => `
-      <div class="stat-card">
-        <div class="stat-num">${val}</div>
-        <div class="stat-label">${label}</div>
-      </div>`
-    )
+    .map((it) => {
+      const isActive =
+        it.type === 'outcome'
+          ? activeOutcomes.has(it.key)
+          : it.key === 'INTERESTED'
+            ? filterInterested
+            : filterRemoveGroup;
+      return `
+      <div class="stat-card clickable ${isActive ? 'active' : ''}" onclick="toggleStatFilter('${it.type}', '${it.key}')">
+        <div class="stat-num">${it.val}</div>
+        <div class="stat-label">${it.label}</div>
+      </div>`;
+    })
     .join('');
 }
 
+window.toggleStatFilter = function (type, key) {
+  if (type === 'outcome') {
+    if (activeOutcomes.has(key)) activeOutcomes.delete(key);
+    else activeOutcomes.add(key);
+  } else if (key === 'INTERESTED') {
+    filterInterested = !filterInterested;
+  } else if (key === 'REMOVE_GROUP') {
+    filterRemoveGroup = !filterRemoveGroup;
+  }
+  loadDashboard();
+};
+
 function renderContacts() {
-  $('selectAllChk').checked = false;
   const rows = dashboard.contacts || [];
   if (!rows.length) {
+    $('selectAllChk').checked = false;
     $('contactsTbody').innerHTML = '<tr><td colspan="6" class="center-box muted">No contacts match these filters.</td></tr>';
+    updateStickyBulkBar();
     return;
   }
   $('contactsTbody').innerHTML = rows
@@ -156,7 +183,7 @@ function renderContacts() {
 
       return `
         <tr>
-          <td><input type="checkbox" class="row-chk" value="${c.id}" /></td>
+          <td><input type="checkbox" class="row-chk" value="${c.id}" ${selectedContactIds.has(c.id) ? 'checked' : ''} onchange="toggleRowSelection(${c.id}, this.checked)" /></td>
           <td>
             <strong>${escapeHtml(c.name)}</strong>
             <div class="admin-row-actions">
@@ -186,6 +213,62 @@ function renderContacts() {
       `;
     })
     .join('');
+  syncSelectAllCheckbox();
+  updateStickyBulkBar();
+}
+
+function syncSelectAllCheckbox() {
+  const rows = dashboard?.contacts || [];
+  $('selectAllChk').checked = rows.length > 0 && rows.every((c) => selectedContactIds.has(c.id));
+}
+
+window.toggleRowSelection = function (id, checked) {
+  if (checked) selectedContactIds.add(id);
+  else selectedContactIds.delete(id);
+  syncSelectAllCheckbox();
+  updateStickyBulkBar();
+};
+
+function getHiddenSelectedCount() {
+  const visible = new Set((dashboard?.contacts || []).map((c) => c.id));
+  let hidden = 0;
+  for (const id of selectedContactIds) {
+    if (!visible.has(id)) hidden += 1;
+  }
+  return hidden;
+}
+
+function closeBulkSubs() {
+  activeBulkSub = null;
+  ['bulkSubAssign', 'bulkSubBatch', 'bulkSubMore'].forEach((id) => {
+    if ($(id)) $(id).classList.add('hidden');
+  });
+}
+
+function toggleBulkSub(panelId) {
+  const same = activeBulkSub === panelId;
+  closeBulkSubs();
+  if (!same && $(panelId)) {
+    $(panelId).classList.remove('hidden');
+    activeBulkSub = panelId;
+  }
+}
+
+function updateStickyBulkBar() {
+  const bar = $('stickyBulkBar');
+  const panel = $('panel_contacts');
+  if (!bar) return;
+  const total = selectedContactIds.size;
+  if (total === 0) {
+    bar.classList.add('hidden');
+    if (panel) panel.classList.remove('has-sticky-bar');
+    closeBulkSubs();
+    return;
+  }
+  const hidden = getHiddenSelectedCount();
+  $('bulkCountText').textContent = hidden > 0 ? `${total} selected (${hidden} hidden)` : `${total} selected`;
+  bar.classList.remove('hidden');
+  if (panel) panel.classList.add('has-sticky-bar');
 }
 
 let activeAdminEditContactId = null;
@@ -204,11 +287,35 @@ window.editAdminContact = function (id) {
   $('adminEditModalBackdrop').classList.remove('hidden');
 };
 
+let priorityDraft = [];
+
+function renderPriorityChips() {
+  const wrap = $('priorityChips');
+  if (!wrap) return;
+  if (!priorityDraft.length) {
+    wrap.innerHTML = '<span class="muted" style="font-size:12px;">Add batches/segments in order (1st, 2nd, 3rd...) then tap Save Priority.</span>';
+    return;
+  }
+  wrap.innerHTML = priorityDraft
+    .map(
+      (item, idx) =>
+        `<span class="badge badge-blue" style="display:inline-flex; align-items:center; gap:5px; padding:4px 8px; font-size:12px;">
+          ${idx + 1}. ${escapeHtml(item)}
+          <button type="button" onclick="removePrioChip(${idx})" style="border:none; background:none; color:inherit; font-weight:700; cursor:pointer; padding:0 2px; line-height:1;">×</button>
+        </span>`
+    )
+    .join('');
+}
+
+window.removePrioChip = function (idx) {
+  priorityDraft.splice(idx, 1);
+  renderPriorityChips();
+};
+
 function renderCallers() {
   const po = dashboard.priorityOrder || [];
-  if ($('prioRank1')) $('prioRank1').value = po[0] || '';
-  if ($('prioRank2')) $('prioRank2').value = po[1] || '';
-  if ($('prioRank3')) $('prioRank3').value = po[2] || '';
+  priorityDraft = [...po];
+  renderPriorityChips();
   if ($('priorityActiveBanner')) {
     $('priorityActiveBanner').innerHTML = po.length
       ? `<strong style="color:#1d4ed8;">Active: ${po.map((x, i) => `${i + 1}. ${escapeHtml(x)}`).join(' → ')}</strong>`
@@ -223,19 +330,21 @@ function renderCallers() {
       (c) => `
       <tr>
         <td>${c.is_active ? `<input type="checkbox" class="caller-chk" value="${c.id}" />` : ''}</td>
-        <td><strong>${escapeHtml(c.name)}</strong> ${c.is_active ? '' : '<span class="badge badge-red">Inactive</span>'}</td>
-        <td>${escapeHtml(c.gender)}</td>
-        <td>${escapeHtml((c.segments || []).join(', '))}</td>
-        <td><strong>${c.done_today}</strong> done / <strong>${c.pending_today}</strong> pending</td>
-        <td style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-          ${
-            c.is_active
-              ? `<input type="number" id="assignQty_${c.id}" min="1" max="100" value="10" style="width:58px; padding:4px 6px; text-align:center;" />
-                 <button class="btn btn-sm btn-primary" onclick="autoAssignCaller(${c.id}, '${escapeHtml(c.name)}')">+ Assign</button>`
-              : ''
-          }
-          ${c.pending_today > 0 ? `<button class="btn btn-sm" onclick="releaseCaller(${c.id}, ${c.pending_today})">Release (${c.pending_today})</button>` : ''}
-          <button class="btn btn-sm" onclick="toggleCallerActive(${c.id}, ${!c.is_active})">${c.is_active ? 'Deactivate' : 'Activate'}</button>
+        <td style="white-space:nowrap;"><strong>${escapeHtml(c.name)}</strong> ${c.is_active ? '' : '<span class="badge badge-red">Inactive</span>'}</td>
+        <td style="white-space:nowrap;">${escapeHtml(c.gender)}</td>
+        <td style="white-space:nowrap;">${escapeHtml((c.segments || []).join(', '))}</td>
+        <td style="white-space:nowrap;"><strong>${c.done_today}</strong> done / <strong>${c.pending_today}</strong> pending</td>
+        <td style="white-space:nowrap;">
+          <div style="display:inline-flex; gap:6px; flex-wrap:nowrap; align-items:center;">
+            ${
+              c.is_active
+                ? `<input type="number" id="assignQty_${c.id}" min="1" max="100" value="10" style="width:58px; padding:4px 6px; text-align:center;" />
+                   <button class="btn btn-sm btn-primary" onclick="autoAssignCaller(${c.id}, '${escapeHtml(c.name)}')">+ Assign</button>`
+                : ''
+            }
+            ${c.pending_today > 0 ? `<button class="btn btn-sm" onclick="releaseCaller(${c.id}, ${c.pending_today})">Release (${c.pending_today})</button>` : ''}
+            <button class="btn btn-sm" onclick="toggleCallerActive(${c.id}, ${!c.is_active})">${c.is_active ? 'Deactivate' : 'Activate'}</button>
+          </div>
         </td>
       </tr>`
     )
@@ -299,17 +408,26 @@ window.toggleCallerActive = async function (id, nextState) {
 };
 
 function getSelectedIds() {
-  return Array.from(document.querySelectorAll('.row-chk:checked')).map((el) => Number(el.value));
+  return [...selectedContactIds];
 }
 
 async function runBulk(action, extra = {}) {
   const contactIds = getSelectedIds();
   if (!contactIds.length) return showToast('Select at least one contact first.');
+  const hidden = getHiddenSelectedCount();
+  if (hidden > 0 && action !== 'archive') {
+    if (!confirm(`Apply this action to ${contactIds.length} selected contact(s), including ${hidden} hidden by your current filter?`)) {
+      return;
+    }
+  }
   try {
     const res = await adminApi('/api/admin/contacts/bulk', {
       method: 'POST',
       body: JSON.stringify({ contactIds, action, ...extra }),
     });
+    selectedContactIds.clear();
+    closeBulkSubs();
+    updateStickyBulkBar();
     showToast(`Updated ${res.affected} contact(s).`);
     await loadDashboard();
   } catch (err) {
@@ -337,17 +455,88 @@ $('lockBtn').addEventListener('click', () => {
   location.reload();
 });
 
-$('applyFiltersBtn').addEventListener('click', loadDashboard);
-$('filterEvent').addEventListener('change', loadDashboard);
-$('filterSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') loadDashboard(); });
-$('selectAllChk').addEventListener('change', (e) => {
-  document.querySelectorAll('.row-chk').forEach((c) => { c.checked = e.target.checked; });
+function syncFilterPills() {
+  $('pillPriority').classList.toggle('active', filterPriority);
+  $('pillAssigned').classList.toggle('active', filterAssigned);
+  $('pillArchived').classList.toggle('active', filterArchived);
+}
+
+['filterEvent', 'filterSegment', 'filterBatch', 'filterGender'].forEach((id) => {
+  $(id).addEventListener('change', loadDashboard);
 });
+
+let searchDebounceTimer = null;
+$('filterSearch').addEventListener('input', () => {
+  clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(loadDashboard, 350);
+});
+$('filterSearch').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    clearTimeout(searchDebounceTimer);
+    loadDashboard();
+  }
+});
+
+$('pillPriority').addEventListener('click', () => {
+  filterPriority = !filterPriority;
+  syncFilterPills();
+  loadDashboard();
+});
+$('pillAssigned').addEventListener('click', () => {
+  filterAssigned = !filterAssigned;
+  syncFilterPills();
+  loadDashboard();
+});
+$('pillArchived').addEventListener('click', () => {
+  filterArchived = !filterArchived;
+  syncFilterPills();
+  loadDashboard();
+});
+$('resetFiltersBtn').addEventListener('click', () => {
+  activeOutcomes.clear();
+  filterInterested = false;
+  filterRemoveGroup = false;
+  filterPriority = false;
+  filterAssigned = false;
+  filterArchived = false;
+  $('filterSegment').value = 'ALL';
+  $('filterBatch').value = 'ALL';
+  $('filterGender').value = 'ALL';
+  $('filterSearch').value = '';
+  syncFilterPills();
+  loadDashboard();
+});
+
+$('selectAllChk').addEventListener('change', (e) => {
+  const checked = e.target.checked;
+  (dashboard?.contacts || []).forEach((c) => {
+    if (checked) selectedContactIds.add(c.id);
+    else selectedContactIds.delete(c.id);
+  });
+  document.querySelectorAll('.row-chk').forEach((chk) => { chk.checked = checked; });
+  updateStickyBulkBar();
+});
+
+$('clearSelectionBtn').addEventListener('click', () => {
+  selectedContactIds.clear();
+  document.querySelectorAll('.row-chk').forEach((chk) => { chk.checked = false; });
+  $('selectAllChk').checked = false;
+  updateStickyBulkBar();
+});
+
+$('openBulkAssignBtn').addEventListener('click', () => toggleBulkSub('bulkSubAssign'));
+$('openBulkBatchBtn').addEventListener('click', () => toggleBulkSub('bulkSubBatch'));
+$('openBulkMoreBtn').addEventListener('click', () => toggleBulkSub('bulkSubMore'));
 
 $('bulkPriorityBtn').addEventListener('click', () => runBulk('mark_priority'));
 $('bulkUnpriorityBtn').addEventListener('click', () => runBulk('unmark_priority'));
 $('bulkArchiveBtn').addEventListener('click', () => {
-  if (confirm('Archive selected contacts? They will be hidden from future events.')) runBulk('archive');
+  const total = selectedContactIds.size;
+  const hidden = getHiddenSelectedCount();
+  const extra = hidden > 0 ? ` (including ${hidden} hidden by current filter)` : '';
+  if (confirm(`Archive ${total} selected contact(s)${extra}? They will be hidden from future events.`)) {
+    runBulk('archive');
+  }
 });
 $('bulkAssignBtn').addEventListener('click', () => {
   const callerId = $('bulkCallerSelect').value;
@@ -731,7 +920,7 @@ $('saveAdminEditBtn').addEventListener('click', async () => {
 $('bulkBatchBtn').addEventListener('click', async () => {
   const val = $('bulkBatchSelect').value;
   if (!val) return showToast('Pick a batch first.');
-  const ids = getSelectedContactIds();
+  const ids = getSelectedIds();
   if (!ids.length) return showToast('Select at least one contact first.');
   const batch = val === '__CLEAR__' ? '' : val;
   try {
@@ -739,6 +928,9 @@ $('bulkBatchBtn').addEventListener('click', async () => {
       method: 'POST',
       body: JSON.stringify({ contactIds: ids, action: 'set_batch', batch }),
     });
+    selectedContactIds.clear();
+    closeBulkSubs();
+    updateStickyBulkBar();
     showToast(batch ? `Tagged ${ids.length} contact(s) as ${batch}.` : `Cleared batch on ${ids.length} contact(s).`);
     $('bulkBatchSelect').value = '';
     await loadDashboard();
@@ -747,12 +939,25 @@ $('bulkBatchBtn').addEventListener('click', async () => {
   }
 });
 
+$('addPrioItemBtn').addEventListener('click', () => {
+  const val = $('prioAddSelect').value;
+  if (!val) return showToast('Select a batch or segment first.');
+  if (priorityDraft.includes(val)) return showToast(`${val} is already in the priority list.`);
+  priorityDraft.push(val);
+  $('prioAddSelect').value = '';
+  renderPriorityChips();
+});
+
 $('savePriorityOrderBtn').addEventListener('click', async () => {
-  const priorityOrder = [$('prioRank1').value, $('prioRank2').value, $('prioRank3').value].filter(Boolean);
+  const pendingVal = $('prioAddSelect').value;
+  if (pendingVal && !priorityDraft.includes(pendingVal)) {
+    priorityDraft.push(pendingVal);
+    $('prioAddSelect').value = '';
+  }
   try {
     await adminApi('/api/admin/settings/priority-order', {
       method: 'POST',
-      body: JSON.stringify({ priorityOrder }),
+      body: JSON.stringify({ priorityOrder: priorityDraft }),
     });
     showToast('Priority order saved.');
     await loadDashboard();
@@ -762,6 +967,8 @@ $('savePriorityOrderBtn').addEventListener('click', async () => {
 });
 
 $('clearPriorityOrderBtn').addEventListener('click', async () => {
+  priorityDraft = [];
+  renderPriorityChips();
   try {
     await adminApi('/api/admin/settings/priority-order', {
       method: 'POST',

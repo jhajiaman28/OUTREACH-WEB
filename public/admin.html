@@ -47,15 +47,6 @@
         <div class="card">
           <div class="filters-grid">
             <select id="filterEvent"></select>
-            <select id="filterOutcome">
-              <option value="ALL">All Outcomes</option>
-              <option value="NOT_CALLED">Not Called</option>
-              <option value="Confirmed">Confirmed</option>
-              <option value="Maybe">Maybe</option>
-              <option value="Busy/Outstation">Busy / Outstation</option>
-              <option value="No Answer">No Answer</option>
-              <option value="Not Interested">Not Interested</option>
-            </select>
             <select id="filterSegment"><option value="ALL">All Segments</option></select>
             <select id="filterBatch">
               <option value="ALL">All Batches</option>
@@ -74,40 +65,13 @@
               <option value="Female">Girls (Female)</option>
               <option value="Unknown">Unknown</option>
             </select>
-            <input type="text" id="filterSearch" placeholder="Search name, phone, note..." />
           </div>
-          <div style="display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
-            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fInterested" /> Interested only</label>
-            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fRemove" /> Remove from group</label>
-            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fPriority" /> Priority only</label>
-            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fAssigned" /> Assigned only</label>
-            <label class="checkbox-row" style="margin:0;"><input type="checkbox" id="fArchived" /> Show archived</label>
-            <button id="applyFiltersBtn" class="btn btn-primary btn-sm">Apply</button>
-          </div>
-
-          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; padding-top:10px; border-top:1px solid var(--border);">
-            <div style="display:inline-flex; gap:6px; align-items:center;">
-              <select id="bulkCallerSelect" style="width:auto; padding:6px 10px;"></select>
-              <button id="bulkAssignBtn" class="btn btn-sm btn-primary">Assign</button>
-            </div>
-            <div style="display:inline-flex; gap:6px; align-items:center;">
-              <select id="bulkBatchSelect" style="width:auto; padding:6px 10px;">
-                <option value="">Set Batch...</option>
-                <option value="P2">P2</option>
-                <option value="Q2">Q2</option>
-                <option value="R2">R2</option>
-                <option value="S2">S2</option>
-                <option value="T2">T2</option>
-                <option value="U2">U2</option>
-                <option value="HBTU">HBTU</option>
-                <option value="__CLEAR__">Clear Batch</option>
-              </select>
-              <button id="bulkBatchBtn" class="btn btn-sm">Apply Batch</button>
-            </div>
-            <button id="bulkPriorityBtn" class="btn btn-sm">★ Priority</button>
-            <button id="bulkUnpriorityBtn" class="btn btn-sm">Unstar</button>
-            <button id="bulkUnassignBtn" class="btn btn-sm">Unassign</button>
-            <button id="bulkArchiveBtn" class="btn btn-sm btn-danger">Archive</button>
+          <input type="text" id="filterSearch" placeholder="Search name, phone, note..." style="margin-top:8px;" />
+          <div class="filter-pills-row">
+            <button type="button" id="pillPriority" class="filter-pill pill-priority">★ Priority</button>
+            <button type="button" id="pillAssigned" class="filter-pill">Assigned</button>
+            <button type="button" id="pillArchived" class="filter-pill">Archived</button>
+            <button type="button" id="resetFiltersBtn" class="link-btn" style="margin-left:auto; font-size:12px;">Reset</button>
           </div>
         </div>
 
@@ -141,6 +105,41 @@
           </div>
           <button id="addContactBtn" class="btn btn-primary btn-sm">Add Contact</button>
         </div>
+        <div id="stickyBulkBar" class="sticky-bulk-bar hidden">
+          <div id="bulkSubAssign" class="bulk-sub-panel hidden">
+            <select id="bulkCallerSelect"></select>
+            <button type="button" id="bulkAssignBtn" class="btn btn-sm btn-primary">Assign</button>
+          </div>
+          <div id="bulkSubBatch" class="bulk-sub-panel hidden">
+            <select id="bulkBatchSelect">
+              <option value="">Set Batch...</option>
+              <option value="P2">P2</option>
+              <option value="Q2">Q2</option>
+              <option value="R2">R2</option>
+              <option value="S2">S2</option>
+              <option value="T2">T2</option>
+              <option value="U2">U2</option>
+              <option value="HBTU">HBTU</option>
+              <option value="__CLEAR__">Clear Batch</option>
+            </select>
+            <button type="button" id="bulkBatchBtn" class="btn btn-sm btn-primary">Apply</button>
+          </div>
+          <div id="bulkSubMore" class="bulk-sub-panel hidden" style="justify-content:space-between;">
+            <button type="button" id="bulkUnpriorityBtn" class="bulk-btn" style="flex:1;">Unstar</button>
+            <button type="button" id="bulkUnassignBtn" class="bulk-btn" style="flex:1;">Unassign</button>
+            <button type="button" id="bulkArchiveBtn" class="btn btn-sm btn-danger" style="flex:1;">Archive</button>
+          </div>
+          <div class="bulk-bar-top">
+            <strong id="bulkCountText">0 selected</strong>
+            <button type="button" id="clearSelectionBtn" class="bulk-clear-btn">Clear</button>
+          </div>
+          <div class="bulk-bar-actions">
+            <button type="button" id="openBulkAssignBtn" class="bulk-btn bulk-btn-primary">Assign</button>
+            <button type="button" id="openBulkBatchBtn" class="bulk-btn">Batch</button>
+            <button type="button" id="bulkPriorityBtn" class="bulk-btn bulk-btn-amber">★ Priority</button>
+            <button type="button" id="openBulkMoreBtn" class="bulk-btn">More ▾</button>
+          </div>
+        </div>
       </div>
 
       <!-- TAB 2: CALLERS -->
@@ -164,9 +163,9 @@
               <button id="clearPriorityOrderBtn" class="btn btn-sm">Clear</button>
             </div>
           </div>
-          <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:8px;">
-            <select id="prioRank1">
-              <option value="">1st Priority...</option>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            <select id="prioAddSelect" style="width:auto; min-width:160px; padding:6px 10px;">
+              <option value="">Select batch / segment...</option>
               <option value="P2">P2</option>
               <option value="Q2">Q2</option>
               <option value="R2">R2</option>
@@ -177,31 +176,9 @@
               <option value="HBTU">HBTU</option>
               <option value="General">General</option>
             </select>
-            <select id="prioRank2">
-              <option value="">2nd Priority...</option>
-              <option value="P2">P2</option>
-              <option value="Q2">Q2</option>
-              <option value="R2">R2</option>
-              <option value="S2">S2</option>
-              <option value="T2">T2</option>
-              <option value="U2">U2</option>
-              <option value="GSVM">GSVM (All)</option>
-              <option value="HBTU">HBTU</option>
-              <option value="General">General</option>
-            </select>
-            <select id="prioRank3">
-              <option value="">3rd Priority...</option>
-              <option value="P2">P2</option>
-              <option value="Q2">Q2</option>
-              <option value="R2">R2</option>
-              <option value="S2">S2</option>
-              <option value="T2">T2</option>
-              <option value="U2">U2</option>
-              <option value="GSVM">GSVM (All)</option>
-              <option value="HBTU">HBTU</option>
-              <option value="General">General</option>
-            </select>
+            <button id="addPrioItemBtn" class="btn btn-sm">+ Add</button>
           </div>
+          <div id="priorityChips" style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px;"></div>
         </div>
 
         <div class="card">

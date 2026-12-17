@@ -60,6 +60,38 @@ async function getPriorityOrder(client) {
   }
 }
 
+async function runDailyResetIfNeeded(pool, activeEventId, todayIST) {
+  try {
+    const res = await pool.query("SELECT value FROM settings WHERE key = 'last_daily_reset_ist'");
+    if (res.rows[0]?.value === todayIST) return;
+    await pool.query(
+      `UPDATE contacts
+       SET is_priority = FALSE, updated_at = NOW()
+       WHERE is_priority = TRUE
+         AND EXISTS (
+           SELECT 1 FROM call_logs l
+           WHERE l.contact_id = contacts.id
+             AND l.event_id = $1
+             AND (l.created_at AT TIME ZONE 'Asia/Kolkata')::date < $2::date
+         )`,
+      [activeEventId, todayIST]
+    );
+    await pool.query(
+      `UPDATE contacts
+       SET assigned_caller_id = NULL, assigned_date = NULL, updated_at = NOW()
+       WHERE assigned_caller_id IS NOT NULL AND assigned_date < $1::date`,
+      [todayIST]
+    );
+    await pool.query(
+      `INSERT INTO settings (key, value) VALUES ('last_daily_reset_ist', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [todayIST]
+    );
+  } catch {
+    // Non-fatal; will retry on next request
+  }
+}
+
 function getPriorityRankForContact(contact, priorityOrder) {
   if (!priorityOrder || !priorityOrder.length) return 99;
   const b = String(contact.batch || '').trim().toLowerCase();
@@ -152,14 +184,16 @@ app.get('/health', async (_req, res) => {
 app.get('/api/bootstrap', requireSiteOpen, async (_req, res) => {
   try {
     const pool = getPool();
+    const todayIST = getTodayIST();
     const [activeEvent, callersRes] = await Promise.all([
       getActiveEvent(pool),
       pool.query('SELECT id, name, gender, segments FROM callers WHERE is_active = TRUE ORDER BY name ASC'),
     ]);
+    await runDailyResetIfNeeded(pool, activeEvent.id, todayIST);
     res.json({
       activeEvent,
       callers: callersRes.rows,
-      todayIST: getTodayIST(),
+      todayIST,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -292,7 +326,7 @@ app.get('/api/caller/:callerId/queue', requireSiteOpen, async (req, res) => {
            UNION ALL
 
            (SELECT DISTINCT ON (l.contact_id, l.caller_id)
-                  c.id AS contact_id, c.name, c.phone, c.gender, c.segment, c.is_priority,
+                  c.id AS contact_id, c.name, c.phone, c.gender, c.segment, COALESCE(c.batch, '') AS batch, c.is_priority,
                   ca.id AS caller_id, ca.name AS caller_name,
                   'Done' AS status,
                   l.outcome,
@@ -774,6 +808,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
     const pool = getPool();
     const todayIST = getTodayIST();
     const activeEvent = await getActiveEvent(pool);
+    await runDailyResetIfNeeded(pool, activeEvent.id, todayIST);
     const urgentMode = await getUrgentMode(pool);
     const sitePaused = await isSitePaused(pool);
     const priorityOrder = await getPriorityOrder(pool);
@@ -804,6 +839,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
               c.assigned_caller_id, ac.name AS assigned_caller_name, c.assigned_date,
               ll.outcome AS event_outcome,
               ll.is_interested AS event_interested,
+              ll.not_interested AS event_not_interested,
               ll.remove_from_group AS event_remove_group,
               ll.note AS event_note,
               ll.created_at AS event_logged_at,
@@ -869,9 +905,18 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       if (batch === 'NONE' && c.batch) return false;
       if (batch !== 'ALL' && batch !== 'NONE' && String(c.batch || '').toLowerCase() !== String(batch).toLowerCase()) return false;
       if (gender !== 'ALL' && String(c.gender || '').toLowerCase() !== String(gender).toLowerCase()) return false;
-      if (outcome === 'NOT_CALLED' && c.event_outcome) return false;
-      if (outcome === 'Not Interested' && c.event_outcome !== 'Not Interested' && !c.event_not_interested) return false;
-      if (outcome !== 'ALL' && outcome !== 'NOT_CALLED' && outcome !== 'Not Interested' && c.event_outcome !== outcome) return false;
+      const outcomeTokens =
+        outcome && outcome !== 'ALL'
+          ? String(outcome).split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      if (outcomeTokens.length > 0) {
+        const matchedOutcome = outcomeTokens.some((tok) => {
+          if (tok === 'NOT_CALLED') return !c.event_outcome;
+          if (tok === 'Not Interested') return c.event_outcome === 'Not Interested' || Boolean(c.event_not_interested);
+          return c.event_outcome === tok;
+        });
+        if (!matchedOutcome) return false;
+      }
       if (interested === 'true' && !c.event_interested) return false;
       if (removeGroup === 'true' && !c.event_remove_group) return false;
       if (priority === 'true' && !c.is_priority) return false;
@@ -920,7 +965,7 @@ app.post('/api/admin/settings/urgent-mode', requireAdmin, async (req, res) => {
 app.post('/api/admin/settings/priority-order', requireAdmin, async (req, res) => {
   try {
     const raw = Array.isArray(req.body?.priorityOrder) ? req.body.priorityOrder : [];
-    const cleaned = [...new Set(raw.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 3);
+    const cleaned = [...new Set(raw.map((s) => String(s || '').trim()).filter(Boolean))].slice(0, 12);
     const pool = getPool();
     await pool.query(
       `INSERT INTO settings (key, value) VALUES ('priority_order', $1)

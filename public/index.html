@@ -57,19 +57,16 @@
       </div>
 
       <div id="pullRow" style="display:flex; gap:8px; align-items:center; margin-bottom:14px;">
-        <input type="number" id="pullCountInput" min="1" max="20" value="5" style="width:72px; text-align:center; font-weight:700;" aria-label="Number of contacts to take" />
+        <input type="number" id="pullCountInput" min="1" max="20" value="5" style="width:66px; text-align:center; font-weight:700;" aria-label="Number of contacts to take" />
         <button id="pullBtn" class="btn btn-primary" style="flex:1;">
           + Take Contacts
+        </button>
+        <button id="returnRemainingBtn" class="btn hidden" style="padding:10px 12px; color:#4b5563;">
+          Return
         </button>
       </div>
 
       <div id="cardsList"></div>
-
-      <div id="returnFooter" class="quiet-footer hidden">
-        <button id="returnRemainingBtn" class="link-btn" style="color:#6b7280;">
-          Can't finish today? Return remaining calls
-        </button>
-      </div>
     </div>
 
     <div class="quiet-footer" style="margin-top:20px;">

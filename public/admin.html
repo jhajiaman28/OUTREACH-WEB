@@ -66,7 +66,7 @@
               <option value="Unknown">Unknown</option>
             </select>
           </div>
-          <input type="text" id="filterSearch" placeholder="Search name, phone, note..." style="margin-top:8px;" />
+          <input type="text" id="filterSearch" placeholder="Search name, phone, note, or history..." style="margin-top:8px;" />
           <div class="filter-pills-row">
             <button type="button" id="pillPriority" class="filter-pill pill-priority">★ Priority</button>
             <button type="button" id="pillAssigned" class="filter-pill">Assigned</button>
@@ -127,10 +127,14 @@
           <div id="bulkSubMore" class="bulk-sub-panel hidden" style="justify-content:space-between;">
             <button type="button" id="bulkUnpriorityBtn" class="bulk-btn" style="flex:1;">Unstar</button>
             <button type="button" id="bulkUnassignBtn" class="bulk-btn" style="flex:1;">Unassign</button>
-            <button type="button" id="bulkArchiveBtn" class="btn btn-sm btn-danger" style="flex:1;">Archive</button>
+            <button type="button" id="bulkArchiveBtn" class="bulk-btn" style="flex:1; border-color:#f87171; color:#fecaca;">Archive</button>
+            <button type="button" id="bulkDeleteForeverBtn" class="btn btn-sm btn-danger" style="flex:1;">Delete Forever</button>
           </div>
           <div class="bulk-bar-top">
-            <strong id="bulkCountText">0 selected</strong>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <strong id="bulkCountText">0 selected</strong>
+              <button type="button" id="toggleViewSelectedBtn" class="bulk-view-btn">View Selected</button>
+            </div>
             <button type="button" id="clearSelectionBtn" class="bulk-clear-btn">Clear</button>
           </div>
           <div class="bulk-bar-actions">

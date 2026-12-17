@@ -636,3 +636,38 @@ th { background: #f9fafb; font-weight: 700; white-space: nowrap; }
   font-size: 13px;
   border-radius: 8px;
 }
+
+/* === Clean Name & Phone Cell + Sticky View Selected Pill === */
+.contact-meta-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: nowrap;
+  margin-top: 2px;
+}
+.row-mini-btn {
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.bulk-view-btn {
+  background: rgba(147, 197, 253, 0.16);
+  border: 1px solid rgba(147, 197, 253, 0.4);
+  color: #bfdbfe;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.bulk-view-btn.active {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #fff;
+}

@@ -896,37 +896,52 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       assignedOnly = 'false',
       showArchived = 'false',
       search = '',
+      selectedIds = '',
     } = req.query;
 
+    const defaultBatches = ['P2', 'Q2', 'R2', 'S2', 'T2', 'U2', 'HBTU', 'LAW', 'PHARMA'];
+    const dbBatches = [...new Set(allContacts.map((c) => String(c.batch || '').trim().toUpperCase()).filter(Boolean))];
+    const extraBatches = dbBatches.filter((b) => !defaultBatches.includes(b)).sort();
+    const batches = [...defaultBatches, ...extraBatches];
+
+    const selectedIdSet = new Set(
+      String(selectedIds || '')
+        .split(',')
+        .map((x) => Number(x.trim()))
+        .filter((n) => Number.isInteger(n) && n > 0)
+    );
+
     const q = String(search || '').trim().toLowerCase();
-    const filtered = allContacts.filter((c) => {
-      if (showArchived !== 'true' && c.is_archived) return false;
-      if (segment !== 'ALL' && c.segment.toLowerCase() !== String(segment).toLowerCase()) return false;
-      if (batch === 'NONE' && c.batch) return false;
-      if (batch !== 'ALL' && batch !== 'NONE' && String(c.batch || '').toLowerCase() !== String(batch).toLowerCase()) return false;
-      if (gender !== 'ALL' && String(c.gender || '').toLowerCase() !== String(gender).toLowerCase()) return false;
-      const outcomeTokens =
-        outcome && outcome !== 'ALL'
-          ? String(outcome).split(',').map((s) => s.trim()).filter(Boolean)
-          : [];
-      if (outcomeTokens.length > 0) {
-        const matchedOutcome = outcomeTokens.some((tok) => {
-          if (tok === 'NOT_CALLED') return !c.event_outcome;
-          if (tok === 'Not Interested') return c.event_outcome === 'Not Interested' || Boolean(c.event_not_interested);
-          return c.event_outcome === tok;
+    const filtered = selectedIdSet.size
+      ? allContacts.filter((c) => selectedIdSet.has(c.id))
+      : allContacts.filter((c) => {
+          if (showArchived !== 'true' && c.is_archived) return false;
+          if (segment !== 'ALL' && c.segment.toLowerCase() !== String(segment).toLowerCase()) return false;
+          if (batch === 'NONE' && c.batch) return false;
+          if (batch !== 'ALL' && batch !== 'NONE' && String(c.batch || '').toLowerCase() !== String(batch).toLowerCase()) return false;
+          if (gender !== 'ALL' && String(c.gender || '').toLowerCase() !== String(gender).toLowerCase()) return false;
+          const outcomeTokens =
+            outcome && outcome !== 'ALL'
+              ? String(outcome).split(',').map((s) => s.trim()).filter(Boolean)
+              : [];
+          if (outcomeTokens.length > 0) {
+            const matchedOutcome = outcomeTokens.some((tok) => {
+              if (tok === 'NOT_CALLED') return !c.event_outcome;
+              if (tok === 'Not Interested') return c.event_outcome === 'Not Interested' || Boolean(c.event_not_interested);
+              return c.event_outcome === tok;
+            });
+            if (!matchedOutcome) return false;
+          }
+          if (interested === 'true' && !c.event_interested) return false;
+          if (removeGroup === 'true' && !c.event_remove_group) return false;
+          if (priority === 'true' && !c.is_priority) return false;
+          if (assignedOnly === 'true' && !c.assigned_caller_name) return false;
+          if (q) {
+            const hay = `${c.name} ${c.phone} ${c.segment} ${c.batch || ''} ${c.event_note || ''} ${c.imported_history || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
         });
-        if (!matchedOutcome) return false;
-      }
-      if (interested === 'true' && !c.event_interested) return false;
-      if (removeGroup === 'true' && !c.event_remove_group) return false;
-      if (priority === 'true' && !c.is_priority) return false;
-      if (assignedOnly === 'true' && !c.assigned_caller_name) return false;
-      if (q) {
-        const hay = `${c.name} ${c.phone} ${c.segment} ${c.batch || ''} ${c.event_note || ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
 
     res.json({
       activeEvent,
@@ -939,6 +954,7 @@ app.get('/api/admin/dashboard', requireAdmin, async (req, res) => {
       stats,
       callers: callersRes.rows,
       segments: segmentsRes.rows.map((r) => r.segment),
+      batches,
       contacts: filtered,
     });
   } catch (err) {
@@ -1325,11 +1341,14 @@ app.post('/api/admin/contacts/bulk', requireAdmin, async (req, res) => {
         [ids]
       );
     } else if (action === 'set_batch') {
-      const nextBatch = String(batch || '').trim().toUpperCase();
+      const nextBatch = String(batch || '').trim().toUpperCase().slice(0, 28);
       await pool.query(
         'UPDATE contacts SET batch = $1, updated_at = NOW() WHERE id = ANY($2::int[])',
         [nextBatch, ids]
       );
+    } else if (action === 'delete_permanent') {
+      await pool.query('DELETE FROM call_logs WHERE contact_id = ANY($1::int[])', [ids]);
+      await pool.query('DELETE FROM contacts WHERE id = ANY($1::int[])', [ids]);
     } else {
       return res.status(400).json({ error: 'Unknown bulk action.' });
     }

@@ -10,6 +10,7 @@ let filterAssigned = false;
 let filterArchived = false;
 const selectedContactIds = new Set();
 let activeBulkSub = null;
+let viewingSelectedOnly = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -82,6 +83,7 @@ async function loadDashboard() {
     params.set('assignedOnly', String(filterAssigned));
     params.set('showArchived', String(filterArchived));
     params.set('search', $('filterSearch').value.trim());
+    if (viewingSelectedOnly && selectedContactIds.size > 0) params.set('selectedIds', [...selectedContactIds].join(','));
 
     dashboard = await adminApi(`/api/admin/dashboard?${params.toString()}`);
     $('adminEventBadge').textContent = dashboard.sitePaused
@@ -113,6 +115,8 @@ async function loadDashboard() {
         .map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`)
         .join('');
 
+    populateBatchDropdowns(dashboard.batches || ['P2', 'Q2', 'R2', 'S2', 'T2', 'U2', 'HBTU', 'LAW', 'PHARMA']);
+
     renderStats();
     renderContacts();
     renderCallers();
@@ -120,6 +124,39 @@ async function loadDashboard() {
   } catch (err) {
     showToast(err.message);
   }
+}
+
+function populateBatchDropdowns(batches) {
+  const opts = batches.map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join('');
+  const setKeep = (id, html) => {
+    const el = $(id);
+    if (!el) return;
+    const prev = el.value;
+    el.innerHTML = html;
+    if ([...el.options].some((o) => o.value === prev)) el.value = prev;
+  };
+  setKeep('filterBatch', '<option value="ALL">All Batches / Tags</option>' + opts + '<option value="NONE">No Tag</option>');
+  setKeep('bulkBatchSelect', '<option value="">Set Batch / Tag...</option>' + opts + '<option value="__NEW__">+ New Tag...</option><option value="__CLEAR__">Clear Tag</option>');
+  setKeep('adminEditBatch', '<option value="">None</option>' + opts + '<option value="__NEW__">+ New Tag...</option>');
+  setKeep('prioAddSelect', '<option value="">Select batch / segment...</option>' + opts + '<option value="GSVM">GSVM (All)</option><option value="General">General</option>');
+  setKeep('ruleBatchSelect', '<option value="ALL">All Batches / Tags</option>' + opts + '<option value="GSVM">GSVM (All)</option><option value="General">General</option>');
+}
+
+function handleNewTagSelect(selectEl) {
+  if (selectEl.value !== '__NEW__') return;
+  const raw = prompt('Enter new tag name (e.g. LAW, PHARMA, SANJAY VAN, IITK):');
+  const tag = String(raw || '').trim().toUpperCase().slice(0, 28);
+  if (!tag) {
+    selectEl.value = '';
+    return;
+  }
+  if (![...selectEl.options].some((o) => o.value === tag)) {
+    const opt = document.createElement('option');
+    opt.value = tag;
+    opt.textContent = tag;
+    selectEl.insertBefore(opt, selectEl.querySelector('option[value="__NEW__"]'));
+  }
+  selectEl.value = tag;
 }
 
 function renderStats() {
@@ -132,7 +169,7 @@ function renderStats() {
     { key: 'No Answer', type: 'outcome', label: 'No Answer', val: s['No Answer'] },
     { key: 'Not Interested', type: 'outcome', label: 'Not Interested', val: s['Not Interested'] },
     { key: 'INTERESTED', type: 'flag', label: 'Interested Tag', val: s.interestedTag },
-    { key: 'REMOVE_GROUP', type: 'flag', label: 'Remove Group', val: s.removeGroupTag },
+    { key: 'REMOVE_GROUP', type: 'flag', label: 'WA Remove', val: s.removeGroupTag },
   ];
   $('statsGrid').innerHTML = items
     .map((it) => {
@@ -185,13 +222,13 @@ function renderContacts() {
         <tr>
           <td><input type="checkbox" class="row-chk" value="${c.id}" ${selectedContactIds.has(c.id) ? 'checked' : ''} onchange="toggleRowSelection(${c.id}, this.checked)" /></td>
           <td>
-            <strong>${escapeHtml(c.name)}</strong>
-            <div class="admin-row-actions">
-              <button class="link-btn" style="font-size:11px;" onclick="editAdminContact(${c.id})">Edit</button>
-              <button class="link-btn" style="font-size:11px;" onclick="openAdminLogModal(${c.id})">Log</button>
+            <strong style="display:block; line-height:1.25;">${escapeHtml(c.name)}</strong>
+            <div class="contact-meta-inline">
+              <span class="contact-phone">${escapeHtml(c.phone)}</span>
+              <button class="row-mini-btn" onclick="editAdminContact(${c.id})">Edit</button>
+              <button class="row-mini-btn" onclick="openAdminLogModal(${c.id})">Log</button>
             </div>
-            <span class="contact-phone">${escapeHtml(c.phone)}</span>
-            <div style="margin-top:4px; display:flex; gap:4px; flex-wrap:wrap;">${tags.join('')}</div>
+            ${tags.length ? `<div style="margin-top:3px; display:flex; gap:4px; flex-wrap:wrap;">${tags.join('')}</div>` : ''}
           </td>
           <td>${escapeHtml(c.gender)}<br /><span class="${segCls}">${escapeHtml(c.batch ? `${c.segment} · ${c.batch}` : c.segment)}</span></td>
           <td class="admin-outcome-cell"><strong>${escapeHtml(c.event_outcome || 'Not Called')}</strong></td>
@@ -266,7 +303,17 @@ function updateStickyBulkBar() {
     return;
   }
   const hidden = getHiddenSelectedCount();
-  $('bulkCountText').textContent = hidden > 0 ? `${total} selected (${hidden} hidden)` : `${total} selected`;
+  $('bulkCountText').textContent =
+    viewingSelectedOnly
+      ? `Viewing ${total} selected`
+      : hidden > 0
+        ? `${total} selected (${hidden} outside view)`
+        : `${total} selected`;
+  const vBtn = $('toggleViewSelectedBtn');
+  if (vBtn) {
+    vBtn.textContent = viewingSelectedOnly ? 'Back to List' : 'View Selected';
+    vBtn.classList.toggle('active', viewingSelectedOnly);
+  }
   bar.classList.remove('hidden');
   if (panel) panel.classList.add('has-sticky-bar');
 }
@@ -415,7 +462,7 @@ async function runBulk(action, extra = {}) {
   const contactIds = getSelectedIds();
   if (!contactIds.length) return showToast('Select at least one contact first.');
   const hidden = getHiddenSelectedCount();
-  if (hidden > 0 && action !== 'archive') {
+  if (hidden > 0 && action !== 'archive' && action !== 'delete_permanent') {
     if (!confirm(`Apply this action to ${contactIds.length} selected contact(s), including ${hidden} hidden by your current filter?`)) {
       return;
     }
@@ -426,6 +473,7 @@ async function runBulk(action, extra = {}) {
       body: JSON.stringify({ contactIds, action, ...extra }),
     });
     selectedContactIds.clear();
+    viewingSelectedOnly = false;
     closeBulkSubs();
     updateStickyBulkBar();
     showToast(`Updated ${res.affected} contact(s).`);
@@ -493,6 +541,7 @@ $('pillArchived').addEventListener('click', () => {
   loadDashboard();
 });
 $('resetFiltersBtn').addEventListener('click', () => {
+  viewingSelectedOnly = false;
   activeOutcomes.clear();
   filterInterested = false;
   filterRemoveGroup = false;
@@ -519,9 +568,34 @@ $('selectAllChk').addEventListener('change', (e) => {
 
 $('clearSelectionBtn').addEventListener('click', () => {
   selectedContactIds.clear();
+  const wasViewing = viewingSelectedOnly;
+  viewingSelectedOnly = false;
   document.querySelectorAll('.row-chk').forEach((chk) => { chk.checked = false; });
   $('selectAllChk').checked = false;
   updateStickyBulkBar();
+  if (wasViewing) loadDashboard();
+});
+
+$('toggleViewSelectedBtn').addEventListener('click', () => {
+  if (!selectedContactIds.size) return;
+  viewingSelectedOnly = !viewingSelectedOnly;
+  loadDashboard();
+});
+
+$('bulkBatchSelect').addEventListener('change', (e) => handleNewTagSelect(e.target));
+$('adminEditBatch').addEventListener('change', (e) => handleNewTagSelect(e.target));
+
+$('bulkDeleteForeverBtn').addEventListener('click', () => {
+  const total = selectedContactIds.size;
+  const hidden = getHiddenSelectedCount();
+  const extra = hidden > 0 ? ` (including ${hidden} outside your current view)` : '';
+  const msg =
+    `PERMANENTLY DELETE ${total} contact(s)${extra} and all their call logs from the server?\n\n` +
+    `This CANNOT be undone.\n` +
+    `Tip: Use "Archive" instead if you want to keep their number blocked from accidental re-import later.`;
+  if (confirm(msg)) {
+    runBulk('delete_permanent');
+  }
 });
 
 $('openBulkAssignBtn').addEventListener('click', () => toggleBulkSub('bulkSubAssign'));
@@ -929,6 +1003,7 @@ $('bulkBatchBtn').addEventListener('click', async () => {
       body: JSON.stringify({ contactIds: ids, action: 'set_batch', batch }),
     });
     selectedContactIds.clear();
+    viewingSelectedOnly = false;
     closeBulkSubs();
     updateStickyBulkBar();
     showToast(batch ? `Tagged ${ids.length} contact(s) as ${batch}.` : `Cleared batch on ${ids.length} contact(s).`);

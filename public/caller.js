@@ -130,7 +130,7 @@ async function loadQueue() {
       teamCallers.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');
     $('teamCallerFilter').value = teamCallers.includes(prevFilter) ? prevFilter : 'ALL';
 
-    $('returnFooter').classList.toggle('hidden', activeTab !== 'pending' || queueData.todayCalls.length === 0);
+    $('returnRemainingBtn').classList.toggle('hidden', activeTab !== 'pending' || queueData.todayCalls.length === 0);
     renderTabs();
     renderCards();
   } catch (err) {
@@ -145,7 +145,7 @@ function renderTabs() {
   $('tabTeam').classList.toggle('active', activeTab === 'team');
   $('pullRow').classList.toggle('hidden', activeTab !== 'pending');
   $('teamFilterWrap').classList.toggle('hidden', activeTab !== 'team');
-  $('returnFooter').classList.toggle('hidden', activeTab !== 'pending' || queueData.todayCalls.length === 0);
+  $('returnRemainingBtn').classList.toggle('hidden', activeTab !== 'pending' || queueData.todayCalls.length === 0);
 }
 
 function formatCounts(counts) {

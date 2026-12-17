@@ -138,7 +138,18 @@ function populateBatchDropdowns(batches) {
   setKeep('filterBatch', '<option value="ALL">All Batches / Tags</option>' + opts + '<option value="NONE">No Tag</option>');
   setKeep('bulkBatchSelect', '<option value="">Set Batch / Tag...</option>' + opts + '<option value="__NEW__">+ New Tag...</option><option value="__CLEAR__">Clear Tag</option>');
   setKeep('adminEditBatch', '<option value="">None</option>' + opts + '<option value="__NEW__">+ New Tag...</option>');
-  setKeep('prioAddSelect', '<option value="">Select batch / segment...</option>' + opts + '<option value="GSVM">GSVM (All)</option><option value="General">General</option>');
+  setKeep(
+    'prioAddSelect',
+    '<option value="">Select outcome / tag / segment...</option>' +
+      '<optgroup label="Outcomes">' +
+      '<option value="Not Called">Not Called</option>' +
+      '<option value="No Answer">No Answer</option>' +
+      '<option value="Maybe">Maybe</option>' +
+      '<option value="Busy/Outstation">Busy / Outstation</option>' +
+      '</optgroup>' +
+      '<optgroup label="Batches / Tags">' + opts + '</optgroup>' +
+      '<optgroup label="Segments"><option value="GSVM">GSVM (All)</option><option value="General">General</option></optgroup>'
+  );
   setKeep('ruleBatchSelect', '<option value="ALL">All Batches / Tags</option>' + opts + '<option value="GSVM">GSVM (All)</option><option value="General">General</option>');
 }
 
@@ -913,6 +924,36 @@ $('addDistRuleBtn').addEventListener('click', () => {
   renderDistRuleChips();
 });
 renderDistRuleChips();
+
+
+$('rearrangeBtn').addEventListener('click', async () => {
+  const callerIds = Array.from(document.querySelectorAll('.caller-chk:checked')).map((el) => Number(el.value));
+  if (!callerIds.length) return showToast('Tick the present caller(s) below first.');
+  if (!confirm(`Reclaim today's uncalled pending contacts back to their previous caller(s) among the ${callerIds.length} ticked caller(s)?`)) {
+    return;
+  }
+  const btn = $('rearrangeBtn');
+  btn.disabled = true;
+  btn.textContent = 'Rearranging...';
+  try {
+    const res = await adminApi('/api/admin/callers/rearrange', {
+      method: 'POST',
+      body: JSON.stringify({ callerIds }),
+    });
+    if (!res.movedCount) {
+      showToast('No pending contacts needed rearranging.');
+    } else {
+      const summary = (res.breakdown || []).map((b) => `${b.name} +${b.count}`).join(', ');
+      showToast(`Rearranged ${res.movedCount} contact(s): ${summary}`);
+    }
+    await loadDashboard();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Rearrange Calls';
+  }
+});
 
 $('distributeBtn').addEventListener('click', async () => {
   const callerIds = [...document.querySelectorAll('.caller-chk:checked')].map((c) => Number(c.value));

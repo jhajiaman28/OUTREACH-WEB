@@ -96,9 +96,11 @@ function getPriorityRankForContact(contact, priorityOrder) {
   if (!priorityOrder || !priorityOrder.length) return 99;
   const b = String(contact.batch || '').trim().toLowerCase();
   const seg = String(contact.segment || '').trim().toLowerCase();
+  const out = contact.latest_outcome ? String(contact.latest_outcome).trim().toLowerCase() : 'not called';
   for (let i = 0; i < priorityOrder.length; i += 1) {
     const token = String(priorityOrder[i] || '').trim().toLowerCase();
     if (!token) continue;
+    if (out === token) return i + 1;
     if (b && b === token) return i + 1;
     if (seg && seg === token) return i + 1;
   }
@@ -451,17 +453,23 @@ async function pullContactsForCaller(pool, callerId, count) {
                 c.is_priority,
                 CASE
                   WHEN array_length($10::text[], 1) IS NULL THEN 99
-                  WHEN LOWER(COALESCE(c.batch, '')) <> '' AND array_position($10::text[], LOWER(c.batch)) IS NOT NULL THEN array_position($10::text[], LOWER(c.batch))
-                  WHEN array_position($10::text[], LOWER(c.segment)) IS NOT NULL THEN array_position($10::text[], LOWER(c.segment))
-                  ELSE 99
+                  ELSE LEAST(
+                    COALESCE(array_position($10::text[], COALESCE(LOWER(ll.outcome), 'not called')), 99),
+                    CASE WHEN LOWER(COALESCE(c.batch, '')) <> '' THEN COALESCE(array_position($10::text[], LOWER(c.batch)), 99) ELSE 99 END,
+                    COALESCE(array_position($10::text[], LOWER(c.segment)), 99)
+                  )
                 END AS prio_rank,
                 (c.last_caller_id = $1) AS is_same_caller,
-                EXISTS (
-                  SELECT 1 FROM call_logs l0
-                  WHERE l0.contact_id = c.id AND l0.event_id = $3
-                ) AS called_in_event
+                (ll.outcome IS NOT NULL) AS called_in_event
          FROM contacts c
          LEFT JOIN callers lc ON lc.id = c.last_caller_id
+         LEFT JOIN LATERAL (
+           SELECT outcome
+           FROM call_logs
+           WHERE contact_id = c.id AND event_id = $3
+           ORDER BY created_at DESC
+           LIMIT 1
+         ) ll ON TRUE
          WHERE c.is_archived = FALSE
            AND (c.assigned_caller_id IS NULL OR c.assigned_date < $4::date)
            AND ($5::boolean = TRUE OR LOWER(c.segment) = ANY($6::text[]))
@@ -485,7 +493,7 @@ async function pullContactsForCaller(pool, callerId, count) {
              OR lc.is_active = FALSE
              OR lc.last_active_at < NOW() - INTERVAL '7 days'
            )
-         ORDER BY gender_rank ASC, c.is_priority DESC, prio_rank ASC, is_same_caller DESC, called_in_event ASC, c.id ASC
+         ORDER BY c.is_priority DESC, is_same_caller DESC, prio_rank ASC, gender_rank ASC, called_in_event ASC, c.id ASC
          LIMIT $9
          FOR UPDATE OF c SKIP LOCKED
        )
@@ -1175,28 +1183,45 @@ app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
     const assignedContactIds = [];
     const assignedCallerIds = [];
 
-    // Round-robin distribution obeying GSVM segment lock, Gender Priority & Same-Caller preference
+    // Pass 1: Give each ticked caller their own previous contacts first (Same-Caller priority)
+    const callerById = new Map(selectedCallers.map((ca) => [ca.id, ca]));
+    remaining.sort((a, b) => {
+      const pa = (a.is_priority ? 0 : 100) + (a.prioRank || 99);
+      const pb = (b.is_priority ? 0 : 100) + (b.prioRank || 99);
+      return pa - pb || a.id - b.id;
+    });
+    for (let i = remaining.length - 1; i >= 0; i -= 1) {
+      const c = remaining[i];
+      const prevCaller = c.last_caller_id ? callerById.get(c.last_caller_id) : null;
+      if (prevCaller && (prevCaller.allowAny || prevCaller.lowerSegs.includes(c.segLower))) {
+        assignedContactIds.push(c.id);
+        assignedCallerIds.push(prevCaller.id);
+        prevCaller.assignedCount += 1;
+        remaining.splice(i, 1);
+      }
+    }
+
+    // Pass 2: Balanced round-robin for remaining pool (lowest assignedCount picks next)
     let progress = true;
     while (progress && remaining.length > 0) {
       progress = false;
-      for (const ca of selectedCallers) {
+      const orderedCallers = [...selectedCallers].sort((a, b) => a.assignedCount - b.assignedCount || a.id - b.id);
+      for (const ca of orderedCallers) {
         let bestIdx = -1;
         let bestKey = null;
         for (let i = 0; i < remaining.length; i += 1) {
           const c = remaining[i];
           if (!ca.allowAny && !ca.lowerSegs.includes(c.segLower)) continue;
-          const gRank = genderRank(ca.gender, c.gender);
           const prio = (c.is_priority ? 0 : 100) + (c.prioRank || 99);
-          const same = c.last_caller_id === ca.id ? 0 : 1;
+          const gRank = genderRank(ca.gender, c.gender);
           const called = c.calledInEvent;
-          const key = [gRank, prio, same, called, c.id];
+          const key = [prio, gRank, called, c.id];
           if (
             !bestKey ||
             key[0] < bestKey[0] ||
             (key[0] === bestKey[0] && key[1] < bestKey[1]) ||
             (key[0] === bestKey[0] && key[1] === bestKey[1] && key[2] < bestKey[2]) ||
-            (key[0] === bestKey[0] && key[1] === bestKey[1] && key[2] === bestKey[2] && key[3] < bestKey[3]) ||
-            (key[0] === bestKey[0] && key[1] === bestKey[1] && key[2] === bestKey[2] && key[3] === bestKey[3] && key[4] < bestKey[4])
+            (key[0] === bestKey[0] && key[1] === bestKey[1] && key[2] === bestKey[2] && key[3] < bestKey[3])
           ) {
             bestKey = key;
             bestIdx = i;
@@ -1208,6 +1233,7 @@ app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
           assignedCallerIds.push(ca.id);
           ca.assignedCount += 1;
           progress = true;
+          break;
         }
       }
     }
@@ -1229,6 +1255,90 @@ app.post('/api/admin/callers/distribute', requireAdmin, async (req, res) => {
       ok: true,
       totalAssigned: assignedContactIds.length,
       breakdown: selectedCallers.map((ca) => ({ id: ca.id, name: ca.name, count: ca.assignedCount })),
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    res.status(500).json({ error: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/admin/callers/rearrange', requireAdmin, async (req, res) => {
+  const callerIds = Array.isArray(req.body?.callerIds)
+    ? [...new Set(req.body.callerIds.map(Number).filter((n) => Number.isInteger(n) && n > 0))]
+    : [];
+  if (!callerIds.length) {
+    return res.status(400).json({ error: 'Tick at least one present caller to rearrange.' });
+  }
+  const pool = getPool();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const todayIST = getTodayIST();
+    const activeEvent = await getActiveEvent(client);
+
+    const callersRes = await client.query(
+      'SELECT id, name, segments FROM callers WHERE id = ANY($1::int[]) AND is_active = TRUE',
+      [callerIds]
+    );
+    const callerMap = new Map();
+    for (const ca of callersRes.rows) {
+      const lowerSegs = (ca.segments || ['General']).map((s) => String(s).trim().toLowerCase());
+      const allowAny = lowerSegs.includes('any') || lowerSegs.includes('all') || lowerSegs.includes('*');
+      callerMap.set(ca.id, { id: ca.id, name: ca.name, lowerSegs, allowAny, received: 0 });
+    }
+    if (!callerMap.size) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'No active callers selected.' });
+    }
+
+    const pendingRes = await client.query(
+      `SELECT c.id, c.segment, c.last_caller_id, c.assigned_caller_id
+       FROM contacts c
+       WHERE c.is_archived = FALSE
+         AND c.assigned_date = $1::date
+         AND c.assigned_caller_id IS NOT NULL
+         AND c.last_caller_id = ANY($2::int[])
+         AND c.assigned_caller_id <> c.last_caller_id
+         AND NOT EXISTS (
+           SELECT 1 FROM call_logs ltoday
+           WHERE ltoday.contact_id = c.id
+             AND ltoday.event_id = $3
+             AND (ltoday.created_at AT TIME ZONE 'Asia/Kolkata')::date = $1::date
+         )
+       FOR UPDATE OF c SKIP LOCKED`,
+      [todayIST, [...callerMap.keys()], activeEvent.id]
+    );
+
+    const moveContactIds = [];
+    const moveTargetIds = [];
+    for (const row of pendingRes.rows) {
+      const target = callerMap.get(row.last_caller_id);
+      if (!target) continue;
+      const segLower = String(row.segment || 'General').trim().toLowerCase();
+      if (!target.allowAny && !target.lowerSegs.includes(segLower)) continue;
+      moveContactIds.push(row.id);
+      moveTargetIds.push(target.id);
+      target.received += 1;
+    }
+
+    if (moveContactIds.length > 0) {
+      await client.query(
+        `UPDATE contacts c
+         SET assigned_caller_id = m.target_id,
+             updated_at = NOW()
+         FROM UNNEST($1::int[], $2::int[]) AS m(contact_id, target_id)
+         WHERE c.id = m.contact_id`,
+        [moveContactIds, moveTargetIds]
+      );
+    }
+
+    await client.query('COMMIT');
+    res.json({
+      ok: true,
+      movedCount: moveContactIds.length,
+      breakdown: [...callerMap.values()].filter((c) => c.received > 0).map((c) => ({ name: c.name, count: c.received })),
     });
   } catch (err) {
     await client.query('ROLLBACK');
